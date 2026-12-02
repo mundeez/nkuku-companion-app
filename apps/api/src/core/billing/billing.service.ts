@@ -11,6 +11,13 @@ import { generateTxRef, verifyWebhookSignature, isMockMode } from './flutterwave
 import { getProvider, providerForCurrency } from './providers/index.js';
 import { sendBillingReminderEmail } from '../security/email.service.js';
 import { notifyStaff } from '../comms/staff-notify.js';
+import { isEnabled } from '../feature-flags/flag.service.js';
+import {
+  ENTITLEMENT_KIND_TIER_PASS,
+  getActiveEntitlement,
+  grantEntitlement,
+  revokeEntitlementForInvoice,
+} from '../entitlements/entitlement.service.js';
 
 const TRIAL_DAYS = 14;
 const GRACE_PERIOD_DAYS = 7; // past_due → suspended after 7 days
@@ -60,16 +67,20 @@ export async function getOrCreateSubscription(prisma: PrismaClient, organization
     // Provision the signup trial (P4): plan code 'trial', 14 days,
     // Business-level features. Expiry is handled by runDailyBillingCron
     // (trialing → past_due → suspended → read-only lock).
+    // ACTIVATION_TRIAL_ENABLED (default on): the trial is anchored to the
+    // org's first flock collection, not signup — the row is created
+    // untimed (all period/trial fields null) until /collect stamps it.
     const trialDays = await getTrialDays(prisma);
     const now = new Date();
-    const trialEnd = addDays(now, trialDays);
+    const activationAnchored = await isEnabled(prisma, 'ACTIVATION_TRIAL_ENABLED', { orgId: organizationId });
+    const trialEnd = activationAnchored ? null : addDays(now, trialDays);
     sub = await prisma.subscription.create({
       data: {
         organizationId,
         planCode: 'trial',
         billingCycle: 'monthly',
         status: 'trialing',
-        currentPeriodStart: now,
+        currentPeriodStart: activationAnchored ? null : now,
         currentPeriodEnd: trialEnd,
         trialEndsAt: trialEnd,
       },
@@ -101,14 +112,18 @@ export async function getTrialDays(prisma: PrismaClient): Promise<number> {
 export async function createSignupTrialSubscription(prisma: any, organizationId: string) {
   const trialDays = await getTrialDays(prisma);
   const now = new Date();
-  const trialEnd = addDays(now, trialDays);
+  // Same ACTIVATION_TRIAL_ENABLED shape as getOrCreateSubscription: when
+  // on, the trial row is untimed until the first flock collection stamps
+  // trialEndsAt = activation + trialDays.
+  const activationAnchored = await isEnabled(prisma, 'ACTIVATION_TRIAL_ENABLED', { orgId: organizationId });
+  const trialEnd = activationAnchored ? null : addDays(now, trialDays);
   return prisma.subscription.create({
     data: {
       organizationId,
       planCode: 'trial',
       billingCycle: 'monthly',
       status: 'trialing',
-      currentPeriodStart: now,
+      currentPeriodStart: activationAnchored ? null : now,
       currentPeriodEnd: trialEnd,
       trialEndsAt: trialEnd,
     },
@@ -309,6 +324,133 @@ export async function subscribeToPlan(prisma: PrismaClient, params: {
 }
 
 /**
+ * Purchase a 7-day tier pass (free_cycle monetization, OQ-6).
+ * Creates an Invoice with planCode='tier_pass_7d' + billingCycle='pass_7d'
+ * whose metadata carries the purchased tier — processPaymentEvent's
+ * entitlement branch grants the Entitlement on payment and NEVER touches
+ * the org's subscription row. The pass invoice hangs off the org's
+ * free_cycle subscription only to satisfy Invoice.subscriptionId (required
+ * FK); it is not a subscription charge.
+ *
+ * Guards: org must be on an ACTIVE free_cycle subscription; tier must be a
+ * self-serve paid plan with pass_7d pricing; one active pass at a time.
+ * Idempotency: an still-open pass invoice for the same subscription within
+ * the last 15 minutes is returned instead of creating a duplicate checkout.
+ */
+export async function purchaseTierPass(prisma: PrismaClient, params: {
+  organizationId: string;
+  planCode: string; // tier to activate for 7 days (basic | grower | business)
+  customerEmail: string;
+  customerName?: string;
+  customerPhone?: string;
+  momoOperator?: string;
+  redirectUrl: string;
+}): Promise<{ invoice: any; checkout: any }> {
+  const { organizationId, customerEmail, customerName, customerPhone, momoOperator, redirectUrl } = params;
+
+  const org = await prisma.organization.findUnique({ where: { id: organizationId } });
+  if (!org) throw new Error('ORGANIZATION_NOT_FOUND');
+
+  // Passes are only purchasable by free_cycle orgs — locked orgs must
+  // subscribe (avoids paywall bypass).
+  const sub = await prisma.subscription.findFirst({
+    where: { organizationId, status: { in: ['trialing', 'active', 'past_due', 'suspended'] }, planCode: { in: PLAN_CODES } },
+    orderBy: { createdAt: 'desc' },
+  });
+  if (!sub || sub.planCode !== 'free_cycle' || sub.status !== 'active') {
+    throw new Error('PASS_REQUIRES_FREE_CYCLE');
+  }
+
+  const activePass = await getActiveEntitlement(prisma, organizationId, ENTITLEMENT_KIND_TIER_PASS);
+  if (activePass) throw new Error('PASS_ALREADY_ACTIVE');
+
+  const tierCode = resolvePlanCode(params.planCode);
+  if (!tierCode) throw new Error('INVALID_PLAN');
+  const plan = await getPlanByCode(prisma, tierCode);
+  if (!plan || !plan.isSelfServe || plan.isTrial) throw new Error('INVALID_PLAN');
+
+  const currency = org.currency || 'ZMW';
+  const amount = await getPrice(prisma, tierCode, 'pass_7d', currency);
+  if (amount <= 0) throw new Error('PASS_NOT_AVAILABLE_FOR_TIER');
+
+  // Idempotent retry: return the still-open pass invoice rather than
+  // minting a second checkout for the same window.
+  const openInvoice = await prisma.invoice.findFirst({
+    where: {
+      subscriptionId: sub.id,
+      planCode: 'tier_pass_7d',
+      status: 'open',
+      createdAt: { gt: addDays(new Date(), -1) }, // same-day retry window
+    },
+    orderBy: { createdAt: 'desc' },
+  });
+  if (openInvoice) {
+    return { invoice: openInvoice, checkout: null };
+  }
+
+  const periodStart = new Date();
+  const periodEnd = addDays(periodStart, 7);
+
+  let provider = providerForCurrency(currency);
+  if (provider.name === 'lenco' && (!customerPhone || !momoOperator)) {
+    provider = getProvider('flutterwave');
+  }
+
+  const invoiceNumber = generateInvoiceNumber();
+  const txRef = generateTxRef();
+
+  const invoice = await prisma.invoice.create({
+    data: {
+      organizationId,
+      subscriptionId: sub.id,
+      invoiceNumber,
+      planCode: 'tier_pass_7d',
+      billingCycle: 'pass_7d',
+      amountDue: amount,
+      amountPaid: 0,
+      currency,
+      status: 'open',
+      periodStart,
+      periodEnd,
+      dueDate: addDays(periodStart, INVOICE_DUE_DAYS),
+      provider: provider.name,
+      providerRef: txRef,
+      metadata: {
+        entitlementPlanCode: tierCode,
+        entitlementKind: ENTITLEMENT_KIND_TIER_PASS,
+      },
+    },
+  });
+
+  const checkout = await provider.initiateCheckout({
+    txRef,
+    amount,
+    currency,
+    customerEmail,
+    customerName,
+    customerPhone,
+    momoOperator,
+    redirectUrl: `${redirectUrl}?invoice_id=${invoice.id}`,
+    meta: {
+      invoice_id: invoice.id,
+      organization_id: organizationId,
+      plan_code: 'tier_pass_7d',
+      billing_cycle: 'pass_7d',
+      entitlement_plan_code: tierCode,
+    },
+  });
+
+  if (checkout.success && checkout.paymentLink) {
+    await prisma.invoice.update({
+      where: { id: invoice.id },
+      data: { paymentLink: checkout.paymentLink },
+    });
+  }
+
+  return { invoice, checkout };
+}
+
+/**
  * Cancel a subscription (downgrade to the floor tier at end of current period).
  * Voids any open invoices to prevent re-activation via stale payment links.
  *
@@ -365,8 +507,9 @@ export async function processPaymentEvent(prisma: PrismaClient, params: {
   txnId?: string;
   rawPayload?: any;
   organizationId?: string; // when provided, verifies the invoice belongs to this org
+  eventType?: string; // webhook event name — refund/chargeback events revoke pass entitlements
 }): Promise<{ success: boolean; invoice?: any; message: string }> {
-  const { txRef, txnId, rawPayload, organizationId } = params;
+  const { txRef, txnId, rawPayload, organizationId, eventType } = params;
 
   // Find the invoice by providerRef
   const invoice = await prisma.invoice.findFirst({
@@ -380,6 +523,36 @@ export async function processPaymentEvent(prisma: PrismaClient, params: {
   // IDOR protection: if organizationId is provided, verify ownership
   if (organizationId && invoice.organizationId !== organizationId) {
     return { success: false, message: 'Invoice does not belong to this organization' };
+  }
+
+  // ── Tier-pass invoices (billingCycle='pass_7d') take a dedicated path ──
+  // They grant an Entitlement, never a subscription change. A refund or
+  // chargeback event on a paid pass invoice revokes the entitlement
+  // immediately (expiresAt=now — the row stays for audit).
+  const isPassInvoice = invoice.billingCycle === 'pass_7d';
+  const isRefundEvent = !!eventType && /refund|chargeback/i.test(eventType);
+  if (isPassInvoice && isRefundEvent) {
+    await prisma.paymentEvent.create({
+      data: {
+        invoiceId: invoice.id,
+        provider: invoice.provider,
+        providerRef: txRef,
+        providerTxnId: txnId || null,
+        amount: invoice.amountPaid || invoice.amountDue,
+        currency: invoice.currency,
+        status: 'refunded',
+        rawPayload: rawPayload || null,
+      },
+    });
+    await revokeEntitlementForInvoice(prisma, invoice.id);
+    await prisma.orgLifecycleEvent.create({
+      data: {
+        organizationId: invoice.organizationId,
+        event: 'pass_revoked',
+        metadata: { invoiceId: invoice.id, eventType },
+      },
+    });
+    return { success: true, invoice, message: 'Pass entitlement revoked' };
   }
 
   // Idempotency: if invoice is already paid, don't process again
@@ -458,6 +631,27 @@ export async function processPaymentEvent(prisma: PrismaClient, params: {
       },
     });
 
+    // Tier-pass invoice: grant the Entitlement and STOP — the org's
+    // subscription row must never be touched by a pass payment.
+    if (isPassInvoice) {
+      const meta = (invoice.metadata && typeof invoice.metadata === 'object' ? invoice.metadata : {}) as Record<string, any>;
+      await grantEntitlement(prisma, {
+        organizationId: invoice.organizationId,
+        kind: meta.entitlementKind || ENTITLEMENT_KIND_TIER_PASS,
+        planCode: meta.entitlementPlanCode,
+        expiresAt: invoice.periodEnd,
+        invoiceId: invoice.id,
+      });
+      await prisma.orgLifecycleEvent.create({
+        data: {
+          organizationId: invoice.organizationId,
+          event: 'pass_purchased',
+          metadata: { invoiceId: invoice.id, planCode: meta.entitlementPlanCode ?? null },
+        },
+      });
+      return { success: true, invoice, message: 'Pass activated' };
+    }
+
     // Activate the subscription (only if it belongs to the same org and is not cancelled)
     const sub = await prisma.subscription.findUnique({ where: { id: invoice.subscriptionId } });
     if (sub && sub.status !== 'cancelled') {
@@ -485,9 +679,11 @@ export async function processPaymentEvent(prisma: PrismaClient, params: {
     return { success: true, invoice, message: 'Payment processed successfully' };
   }
 
-  // Payment failed — mark subscription as past_due
+  // Payment failed — mark subscription as past_due. Pass invoices hang
+  // off the free_cycle subscription but are NOT subscription charges —
+  // a failed pass payment must never flip the org's plan subscription.
   const sub = await prisma.subscription.findUnique({ where: { id: invoice.subscriptionId } });
-  if (sub && sub.status === 'trialing') {
+  if (!isPassInvoice && sub && sub.status === 'trialing') {
     await prisma.subscription.update({
       where: { id: sub.id },
       data: { status: 'past_due' },
@@ -516,6 +712,52 @@ export async function verifyPaymentRedirect(prisma: PrismaClient, params: {
 }
 
 /**
+ * Transition an expired trialing subscription into the free_cycle tier
+ * (docs/designs/free-cycle-monetization.md). Only called for orgs with
+ * firstFlockActivatedAt set — they have at least one collected flock to
+ * pick from. The most recently collected flock becomes the default pick;
+ * currentPeriodEnd = now + 10 weeks is the outer bound the termination
+ * sweep enforces.
+ */
+async function transitionToFreeCycle(prisma: PrismaClient, sub: any) {
+  const now = new Date();
+  const periodEnd = addDays(now, 70); // 10-week outer bound
+
+  const picked = await prisma.broilerFlock.findFirst({
+    where: { organizationId: sub.organizationId, chicksCollected: true },
+    orderBy: [
+      { collectionDate: { sort: 'desc', nulls: 'last' } },
+      { createdAt: 'desc' },
+    ],
+    select: { id: true },
+  });
+
+  await prisma.subscription.update({
+    where: { id: sub.id },
+    data: {
+      status: 'active',
+      planCode: 'free_cycle',
+      currentPeriodStart: now,
+      currentPeriodEnd: periodEnd,
+    },
+  });
+  await prisma.organization.update({
+    where: { id: sub.organizationId },
+    data: {
+      planCode: 'free_cycle',
+      ...(picked ? { freeCycleFlockId: picked.id } : {}),
+    },
+  });
+  await prisma.orgLifecycleEvent.create({
+    data: {
+      organizationId: sub.organizationId,
+      event: 'free_cycle_entered',
+      metadata: { subscriptionId: sub.id, pickedFlockId: picked?.id ?? null },
+    },
+  });
+}
+
+/**
  * Daily cron: check for expired subscriptions, past_due grace periods,
  * and generate recurring invoices for active paid subscriptions.
  */
@@ -531,7 +773,11 @@ export async function runDailyBillingCron(prisma: PrismaClient): Promise<{
   let trialsExpired = 0;
   let remindersSent_ = 0;
 
-  // 1. Expire trials — move trialing subscriptions with past trialEndsAt to past_due
+  // 1. Expire trials — move trialing subscriptions with past trialEndsAt.
+  //    Activated orgs (firstFlockActivatedAt set) transition to free_cycle;
+  //    never-activated orgs keep the existing pay-or-lock path (past_due).
+  //    Rows with trialEndsAt=null (activation-anchored trials awaiting a
+  //    first collection) never match the `lt: now` filter — skipped.
   const expiredTrials = await prisma.subscription.findMany({
     where: {
       status: 'trialing',
@@ -540,11 +786,19 @@ export async function runDailyBillingCron(prisma: PrismaClient): Promise<{
     },
   });
   for (const sub of expiredTrials) {
-    await prisma.subscription.update({
-      where: { id: sub.id },
-      data: { status: 'past_due' },
+    const org = await prisma.organization.findUnique({
+      where: { id: sub.organizationId },
+      select: { firstFlockActivatedAt: true },
     });
-    trialsExpired++;
+    if (org?.firstFlockActivatedAt) {
+      await transitionToFreeCycle(prisma, sub);
+    } else {
+      await prisma.subscription.update({
+        where: { id: sub.id },
+        data: { status: 'past_due' },
+      });
+      trialsExpired++;
+    }
   }
 
   // 2. Suspend past_due subscriptions past the grace period
@@ -572,13 +826,58 @@ export async function runDailyBillingCron(prisma: PrismaClient): Promise<{
     subscriptionsSuspended++;
   }
 
-  // 3. Generate recurring invoices for active paid subscriptions (plans and
-  // add-ons alike) whose period has ended. Trial subs never reach 'active'
-  // on their own and 'free' only remains on un-migrated rows — exclude both.
+  // 3. Free Cycle lifecycle (docs/designs/free-cycle-monetization.md):
+  //    picked flock completed/cancelled/sold → suspend; currentPeriodEnd
+  //    (=transition+10wk) + 4wk passed with flock still live → suspend.
+  //    currentPeriodEnd passed + flock live in between → derived
+  //    minimal-write-only mode (no cron action needed).
+  const freeCycleSubs = await prisma.subscription.findMany({
+    where: {
+      planCode: 'free_cycle',
+      status: 'active',
+      organization: { isDemo: false, deletedAt: null },
+    },
+  });
+  const FOUR_WEEKS_MS = 28 * 24 * 60 * 60 * 1000;
+  for (const sub of freeCycleSubs) {
+    const org = await prisma.organization.findUnique({ where: { id: sub.organizationId } });
+    if (!org) continue;
+
+    let terminate = false;
+    if (org.freeCycleFlockId) {
+      const flock = await prisma.broilerFlock.findUnique({
+        where: { id: org.freeCycleFlockId },
+        select: { status: true },
+      });
+      if (flock && ['completed', 'cancelled', 'sold'].includes(flock.status)) terminate = true;
+    }
+    if (!terminate && sub.currentPeriodEnd && now.getTime() > sub.currentPeriodEnd.getTime() + FOUR_WEEKS_MS) {
+      terminate = true;
+    }
+    if (!terminate) continue;
+
+    await prisma.subscription.update({ where: { id: sub.id }, data: { status: 'suspended' } });
+    await prisma.organization.update({ where: { id: org.id }, data: { planCode: 'basic' } });
+    await prisma.orgLifecycleEvent.create({
+      data: {
+        organizationId: org.id,
+        event: 'suspended',
+        metadata: { reason: 'free_cycle_terminated', subscriptionId: sub.id },
+      },
+    });
+    subscriptionsSuspended++;
+  }
+
+  // 4. Generate recurring invoices for active paid subscriptions (plans and
+  // add-ons alike) whose period has ended. Trial/free_cycle subs never
+  // reach 'active' billing and 'free' only remains on un-migrated rows —
+  // exclude all three. The free_cycle exemption MUST precede the
+  // currentPeriodEnd comparison: its period end doubles as the 10-week
+  // outer bound and must never trigger renewal invoicing.
   const activeSubs = await prisma.subscription.findMany({
     where: {
       status: 'active',
-      planCode: { notIn: ['free', 'trial'] },
+      planCode: { notIn: ['free', 'trial', 'free_cycle'] },
       currentPeriodEnd: { lt: now },
       organization: { isDemo: false, deletedAt: null },
     },
@@ -586,6 +885,13 @@ export async function runDailyBillingCron(prisma: PrismaClient): Promise<{
   for (const sub of activeSubs) {
     const org = await prisma.organization.findUnique({ where: { id: sub.organizationId } });
     if (!org) continue;
+
+    // Retired add-on: honor until currentPeriodEnd (which has now passed —
+    // that's why this row matched), then lapse. No renewal invoices.
+    if (sub.planCode === 'remove_ads_addon') {
+      await prisma.subscription.update({ where: { id: sub.id }, data: { status: 'suspended' } });
+      continue;
+    }
 
     // Check if there's already an open invoice for the next period
     const periodStart = sub.currentPeriodEnd || now;
@@ -675,7 +981,7 @@ export async function runDailyBillingCron(prisma: PrismaClient): Promise<{
     invoicesGenerated++;
   }
 
-  // 4. Dunning — remind on open invoices at T-7, T-1 (before due) and
+  // 5. Dunning — remind on open invoices at T-7, T-1 (before due) and
   // T+1, T+5 (past due). remindersSent is a bitmask so each sends once.
   const openInvoices = await prisma.invoice.findMany({
     where: { status: 'open', organization: { isDemo: false, deletedAt: null } },

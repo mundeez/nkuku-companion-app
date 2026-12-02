@@ -5,10 +5,16 @@
 
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { PrismaClient } from '@prisma/client';
-import { getEffectivePlanCode, getEffectivePlanLimits, getOrCreateSubscription } from './billing.service.js';
-import { hasFeature, getPlan } from './plans.js';
+import {
+  getActiveTenantOverride,
+  getEffectivePlanCode,
+  getEffectivePlanLimits,
+  getOrCreateSubscription,
+} from './billing.service.js';
+import { resolvePlanCode, getPlan, type PlanCode } from './plans.js';
 import { getPlanByCode } from './plan-store.js';
 import { hasActiveAddon } from './addons.js';
+import { ENTITLEMENT_KIND_TIER_PASS, getActiveEntitlement } from '../entitlements/entitlement.service.js';
 
 /**
  * Whether ads should be shown to this organization: Free tier only, and
@@ -65,6 +71,48 @@ export async function requirePlatformAdmin(request: FastifyRequest, reply: Fasti
 }
 
 /**
+ * The plan tier an organization effectively runs under for gating
+ * (free-cycle monetization): an active tier-pass Entitlement's planCode
+ * wins over the subscription's plan code, while a staff TenantOverride
+ * planCode still wins over both (explicit staff comp intent).
+ */
+export async function effectiveTierCode(prisma: PrismaClient, organizationId: string): Promise<string> {
+  const override = await getActiveTenantOverride(prisma, organizationId);
+  if (override?.planCode) {
+    return (resolvePlanCode(override.planCode) ?? 'basic') as PlanCode;
+  }
+  const pass = await getActiveEntitlement(prisma, organizationId, ENTITLEMENT_KIND_TIER_PASS);
+  if (pass?.planCode) return pass.planCode;
+  return getEffectivePlanCode(prisma, organizationId);
+}
+
+/**
+ * Effective plan limits resolved against the EFFECTIVE tier (active pass
+ * included), with the same TenantOverride.limitsJson merge
+ * getEffectivePlanLimits applies.
+ */
+export async function effectiveTierLimits(prisma: PrismaClient, organizationId: string) {
+  const planCode = await effectiveTierCode(prisma, organizationId);
+  const dbPlan = await getPlanByCode(prisma, planCode);
+  const plan = dbPlan ?? getPlan(planCode);
+  const limits: any = { ...(plan?.limits ?? {}) };
+  const override = await getActiveTenantOverride(prisma, organizationId);
+  if (override?.limitsJson && typeof override.limitsJson === 'object' && !Array.isArray(override.limitsJson)) {
+    Object.assign(limits, override.limitsJson);
+  }
+  return limits;
+}
+
+/**
+ * Feature list of the effective tier (pass-aware), after the
+ * TenantOverride.limitsJson merge — `features` key replaces outright.
+ */
+export async function effectivePlanFeatures(prisma: PrismaClient, organizationId: string): Promise<string[]> {
+  const limits = await effectiveTierLimits(prisma, organizationId);
+  return Array.isArray(limits?.features) ? limits.features : [];
+}
+
+/**
  * Check if the organization's current plan includes a feature.
  * Returns 403 if the feature is not available on the current tier.
  */
@@ -76,13 +124,9 @@ export function requireFeature(feature: string) {
       return reply.status(403).send({ error: 'FORBIDDEN', message: 'No organization context' });
     }
 
-    const planCode = await getEffectivePlanCode(prisma, organizationId);
-    // Effective limits fold in any active TenantOverride (limitsJson may
-    // extend/replace the plan's feature list — P2 staff overrides).
-    const limits = await getEffectivePlanLimits(prisma, organizationId);
-    const enabled = Array.isArray(limits?.features)
-      ? limits.features.includes(feature)
-      : hasFeature(planCode, feature);
+    const planCode = await effectiveTierCode(prisma, organizationId);
+    // Pass-aware: an active tier pass lifts the feature set to its tier.
+    const enabled = (await effectivePlanFeatures(prisma, organizationId)).includes(feature);
     if (!enabled) {
       const plan = (await getPlanByCode(prisma, planCode)) ?? getPlan(planCode);
       return reply.status(402).send({
@@ -176,11 +220,11 @@ export async function checkDocumentLimit(
   organizationId: string,
   currentDocCount: number,
 ): Promise<{ allowed: boolean; reason?: string; currentPlan?: string }> {
-  const planCode = await getEffectivePlanCode(prisma, organizationId);
+  const planCode = await effectiveTierCode(prisma, organizationId);
   const plan = (await getPlanByCode(prisma, planCode)) ?? getPlan(planCode);
   if (!plan) return { allowed: false, reason: 'Unknown plan' };
 
-  const limits = await getEffectivePlanLimits(prisma, organizationId);
+  const limits = await effectiveTierLimits(prisma, organizationId);
   const max = limits.maxDocumentsPerRecord ?? plan.limits.maxDocumentsPerRecord;
   if (max === -1) return { allowed: true };
   if (max === 0) {

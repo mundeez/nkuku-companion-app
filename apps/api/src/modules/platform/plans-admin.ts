@@ -38,7 +38,7 @@ const PlanPatchSchema = z.object({
 const PricesSchema = z.object({
   prices: z.array(
     z.object({
-      billingCycle: z.enum(['monthly', 'cycle_3mo', 'annual']),
+      billingCycle: z.enum(['monthly', 'cycle_3mo', 'annual', 'pass_7d']),
       currency: z.string().length(3),
       amount: z.number().min(0),
     }),

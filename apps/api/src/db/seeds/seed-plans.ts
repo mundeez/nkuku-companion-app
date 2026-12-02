@@ -142,5 +142,23 @@ export async function seedPlans(prisma: PrismaClient) {
     }
   }
 
+  // ── 4. ACTIVATION_TRIAL_ENABLED flag (free-cycle monetization) ──
+  // Activation-anchored 14-day trial: when on, new trial subscriptions are
+  // created untimed (trialEndsAt=null) until the org's first flock
+  // collection stamps the window. Staff can still disable per-org/per-plan
+  // via the platform flags console — update:{} keeps their edits.
+  await prisma.featureFlag.upsert({
+    where: { key: 'ACTIVATION_TRIAL_ENABLED' },
+    update: {},
+    create: {
+      key: 'ACTIVATION_TRIAL_ENABLED',
+      description:
+        'Anchor the signup trial to the org\'s first flock collection instead of signup (free-cycle monetization).',
+      enabledByDefault: true,
+      planOverrides: {},
+      orgOverrides: {},
+    },
+  });
+
   console.log('[SEED] Plans seed complete');
 }

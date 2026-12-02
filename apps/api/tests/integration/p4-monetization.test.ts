@@ -128,10 +128,12 @@ describe('P4 — plans, trial, lock, flags, announcements, catalogue', () => {
       expect(sub).not.toBeNull();
       expect(sub!.planCode).toBe('trial');
       expect(sub!.status).toBe('trialing');
-      expect(sub!.trialEndsAt).not.toBeNull();
-      const days = (sub!.trialEndsAt!.getTime() - sub!.createdAt.getTime()) / 86_400_000;
-      expect(days).toBeGreaterThan(13);
-      expect(days).toBeLessThan(15);
+      // ACTIVATION_TRIAL_ENABLED (default on, free-cycle monetization):
+      // the trial is anchored to the org's first flock collection — the
+      // subscription row is created untimed until /collect stamps it.
+      expect(sub!.trialEndsAt).toBeNull();
+      expect(sub!.currentPeriodStart).toBeNull();
+      expect(sub!.currentPeriodEnd).toBeNull();
 
       const org = await prisma.organization.findUnique({ where: { id: orgId } });
       expect(org?.planCode).toBe('trial');
@@ -143,7 +145,8 @@ describe('P4 — plans, trial, lock, flags, announcements, catalogue', () => {
       expect(res.data.state).toBe('trialing');
       expect(res.data.planCode).toBe('trial');
       expect(res.data.planName).toBeTruthy();
-      expect(res.data.daysLeftInTrial).toBeGreaterThanOrEqual(13);
+      // Untimed activation-anchored trial → no countdown yet.
+      expect(res.data.daysLeftInTrial).toBeNull();
       expect(res.data.showAds).toBe(false); // trial is ad-free
     });
 
@@ -248,7 +251,7 @@ describe('P4 — plans, trial, lock, flags, announcements, catalogue', () => {
 
       // restore the full grower matrix
       const { PLANS } = await import('../../src/core/billing/plans.js');
-      const prices = (['monthly', 'cycle_3mo', 'annual'] as const).flatMap((cycle) =>
+      const prices = (['monthly', 'cycle_3mo', 'annual', 'pass_7d'] as const).flatMap((cycle) =>
         (['ZMW', 'BWP', 'USD'] as const).map((currency) => ({
           billingCycle: cycle,
           currency,

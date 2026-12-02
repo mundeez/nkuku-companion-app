@@ -275,40 +275,43 @@ describe('Advertising (Phase 4b)', () => {
       expect(data.addons.some((a: any) => a.code === 'remove_ads_addon')).toBe(true);
     });
 
-    it('purchasing the add-on stops ads from serving (mock payment)', async () => {
+    it('is retired for new purchases; existing active add-ons are honored until period end', async () => {
+      // Retired (free-cycle monetization): new purchases are rejected —
+      // ad removal now comes with the plan tier or a 7-day tier pass.
       const { status, data } = await authedRequest(
         '/api/v1/billing/addons/remove_ads_addon/subscribe',
         { method: 'POST', body: JSON.stringify({}) },
         regularToken,
       );
-      expect(status).toBe(200);
-      expect(data.checkout).toBeDefined();
+      expect(status).toBe(400);
+      expect(data.error).toBe('ADDON_RETIRED');
 
-      // The add-on's trialing subscription must have a trialEndsAt set, so
-      // an unpaid add-on is swept back to past_due/suspended by the daily
-      // billing cron instead of granting ad-free access indefinitely.
-      const addonSub = await prisma.subscription.findFirst({
-        where: { organizationId: regularOrgId, planCode: 'remove_ads_addon' },
-        orderBy: { createdAt: 'desc' },
+      // Honor window: an org still holding an active (unexpired) add-on
+      // subscription keeps ad-free service until currentPeriodEnd. Seed the
+      // row directly — the purchase path no longer exists.
+      const addonSub = await prisma.subscription.create({
+        data: {
+          organizationId: regularOrgId,
+          planCode: 'remove_ads_addon',
+          billingCycle: 'monthly',
+          status: 'active',
+          currentPeriodStart: new Date(),
+          currentPeriodEnd: new Date(Date.now() + 30 * 86400000),
+        },
       });
-      expect(addonSub?.trialEndsAt).not.toBeNull();
+      try {
+        const { data: serveData } = await authedRequest('/api/v1/ads/serve?page=dashboard&placement=banner', {}, regularToken);
+        expect(serveData.source).toBe('none');
 
-      // Mock-pay the addon invoice (dev-only endpoint, mock mode)
-      const txRef = data.invoice?.providerRef;
-      if (txRef) {
-        await authedRequest(`/api/v1/billing/dev/mock-pay?txRef=${txRef}`, {}, regularToken);
+        // The org's actual plan must remain "basic" — add-ons must never
+        // overwrite the org's plan tier.
+        const { data: subData } = await authedRequest('/api/v1/billing/subscription', {}, regularToken);
+        expect(subData.planCode).toBe('basic');
+        expect(subData.adsShown).toBe(false);
+        expect(subData.addons.remove_ads_addon).toBe(true);
+      } finally {
+        await prisma.subscription.delete({ where: { id: addonSub.id } });
       }
-
-      const { data: serveData } = await authedRequest('/api/v1/ads/serve?page=dashboard&placement=banner', {}, regularToken);
-      expect(serveData.source).toBe('none');
-
-      // The org's actual plan must remain "basic" — add-ons must never
-      // overwrite the org's plan tier.
-      const { data: subData } = await authedRequest('/api/v1/billing/subscription', {}, regularToken);
-      expect(subData.planCode).toBe('basic');
-      expect(subData.addons.remove_ads_addon).toBe(true);
-
-      await authedRequest('/api/v1/billing/addons/remove_ads_addon/cancel', { method: 'POST', body: '{}' }, regularToken);
     });
   });
 

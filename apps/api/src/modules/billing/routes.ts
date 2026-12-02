@@ -7,10 +7,12 @@ import { getSelfServePlans } from '../../core/billing/plan-store.js';
 import {
   getSubscriptionInfo,
   subscribeToPlan,
+  purchaseTierPass,
   cancelSubscription,
   processPaymentEvent,
   verifyPaymentRedirect,
 } from '../../core/billing/billing.service.js';
+import { ENTITLEMENT_KIND_TIER_PASS, getActiveEntitlement } from '../../core/entitlements/entitlement.service.js';
 import { verifyWebhookSignature } from '../../core/billing/flutterwave.service.js';
 import { allProvidersMock } from '../../core/billing/providers/index.js';
 import { getPlanLimitsForOrg, shouldShowAds } from '../../core/billing/feature-gate.js';
@@ -32,6 +34,16 @@ const VerifyPaymentSchema = z.object({
   txRef: z.string().min(1),
   txnId: z.string().optional(),
   status: z.string().optional(),
+});
+
+// 7-day tier pass purchase (free_cycle orgs only). planCode is the TIER
+// being pass-activated (basic | grower | business) — the invoice itself is
+// recorded as planCode='tier_pass_7d' internally.
+const PassPurchaseSchema = z.object({
+  planCode: z.string().min(1),
+  momoOperator: z.enum(['mtn', 'airtel', 'zamtel']).optional(),
+  redirectUrl: z.string().url().optional(),
+  idempotencyKey: z.string().max(100).optional(),
 });
 
 // Validates a caller-supplied redirectUrl is same-origin or from an
@@ -198,6 +210,69 @@ export async function buildBillingModule(app: FastifyInstance) {
     }
   });
 
+  // ── POST /pass/purchase — buy a 7-day tier pass (free_cycle orgs only) ──
+  // denyImpersonation + owner role: same billing-write policy as /subscribe.
+  app.post('/pass/purchase', { preHandler: [authenticate, denyImpersonation, requireRole('owner')] }, async (request, reply) => {
+    const organizationId = getOrganizationId(request);
+    const _authUser = (request as any).authUser;
+
+    let body;
+    try {
+      body = PassPurchaseSchema.parse(request.body);
+    } catch (err: any) {
+      return reply.status(400).send({ error: 'VALIDATION_ERROR', message: err.errors?.[0]?.message || 'Invalid request' });
+    }
+
+    const user = await prisma.user.findUnique({ where: { id: _authUser.userId } });
+    if (!user) return reply.status(404).send({ error: 'USER_NOT_FOUND' });
+
+    const redirectUrl = body.redirectUrl || `${process.env.WEB_BASE_URL || 'http://localhost:30000'}/billing/callback`;
+    const redirectError = validateRedirectUrl(body.redirectUrl);
+    if (redirectError) {
+      return reply.status(400).send({ error: 'INVALID_REDIRECT_URL', message: redirectError });
+    }
+
+    try {
+      const result = await purchaseTierPass(prisma, {
+        organizationId,
+        planCode: body.planCode,
+        customerEmail: user.email || '',
+        customerName: user.name || undefined,
+        customerPhone: user.phone || undefined,
+        momoOperator: body.momoOperator,
+        redirectUrl,
+      });
+      return reply.status(200).send({
+        invoice: result.invoice,
+        checkout: result.checkout
+          ? {
+              success: result.checkout.success,
+              paymentLink: result.checkout.paymentLink,
+              txRef: result.checkout.txRef,
+              message: result.checkout.message,
+            }
+          : null,
+      });
+    } catch (err: any) {
+      return reply.status(400).send({ error: err.message || 'PASS_PURCHASE_FAILED' });
+    }
+  });
+
+  // ── GET /pass/status — active tier pass + days remaining ──
+  app.get('/pass/status', { preHandler: [authenticate] }, async (request) => {
+    const organizationId = getOrganizationId(request);
+    const pass = await getActiveEntitlement(prisma, organizationId, ENTITLEMENT_KIND_TIER_PASS);
+    return {
+      activePass: pass
+        ? {
+            planCode: pass.planCode,
+            expiresAt: pass.expiresAt.toISOString(),
+            daysRemaining: Math.max(0, Math.ceil((pass.expiresAt.getTime() - Date.now()) / 86400000)),
+          }
+        : null,
+    };
+  });
+
   // ── POST /cancel — cancel subscription (downgrade to basic @ K0) ──
   // denyImpersonation: cancellation is on the P2 impersonation denylist.
   // P4: lands on 'basic' with priceOverride=0 — same "free forever"
@@ -280,8 +355,9 @@ export async function buildBillingModule(app: FastifyInstance) {
       return reply.status(400).send({ error: 'INVALID_WEBHOOK' });
     }
 
-    // Only process charge completion events
-    if (body.event !== 'charge.completed') {
+    // Process charge completions and refund/chargeback events (the latter
+    // revoke tier-pass entitlements — see processPaymentEvent).
+    if (body.event !== 'charge.completed' && !/refund|chargeback/i.test(body.event)) {
       return reply.status(200).send({ success: true, message: `Ignored event: ${body.event}` });
     }
 
@@ -299,6 +375,7 @@ export async function buildBillingModule(app: FastifyInstance) {
       txRef,
       txnId: data.id?.toString(),
       rawPayload: body,
+      eventType: body.event,
     });
 
     // Flutterwave expects a 200 response
