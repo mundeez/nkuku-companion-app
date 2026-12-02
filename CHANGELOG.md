@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.61.0] — 2026-12-02
+
+### Free-cycle monetization — Phase 1: schema foundation
+
+Phase 1 of `docs/designs/free-cycle-monetization.md` — post-trial monetization.
+Schema/plumbing only; enforcement and billing logic land in later phases.
+
+- **Schema** — new `Entitlement` and `OrgLifecycleEvent` models; `Invoice.metadata`
+  (Json?); `BillingCycle` enum gains `pass_7d`; Organization gains six lifecycle
+  columns (`firstFlockActivatedAt`, `freeCycleFlockId` FK → broiler_flocks
+  SET NULL, `freeCyclePickCount`, `setupWarnedAt`, `archivedAt`, `lastActiveAt`)
+  plus a `firstFlockActivatedAt` backfill.
+- **Migration** — `20261202000001_free_cycle_monetization` (applied to dev and
+  test DBs).
+- **Billing plans** — `PlanCode` gains `free_cycle` (non-self-serve, 1 collected
+  flock, 1 user, basic features); `pass_7d` billing cycle added across
+  `plans.ts`, `plan-store.ts`, and `seed-plans.ts`, with pass prices derived
+  per OQ-6 formula (ceil(monthly ÷ 4.33 × 1.25)) in ZMW/BWP/USD.
+- **Compliance** — `organizations/lifecycle.service.ts` model registry now
+  includes `entitlement` and `orgLifecycleEvent` so DPA export/purge covers
+  them (security-audit fix).
+- **Version** — mobile pubspec bumped to `1.61.0+166`.
+
 ## [1.60.1] — 2026-11-26
 
 ### Follow-up patch — v1.60.0 limitation items

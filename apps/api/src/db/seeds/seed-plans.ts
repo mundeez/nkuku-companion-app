@@ -19,7 +19,7 @@
 import type { PrismaClient } from '@prisma/client';
 import { PLANS, type PlanCode } from '../../core/billing/plans.js';
 
-const CYCLES = ['monthly', 'cycle_3mo', 'annual'] as const;
+const CYCLES = ['monthly', 'cycle_3mo', 'annual', 'pass_7d'] as const;
 const CURRENCIES = ['ZMW', 'BWP', 'USD'] as const;
 
 export async function seedPlans(prisma: PrismaClient) {

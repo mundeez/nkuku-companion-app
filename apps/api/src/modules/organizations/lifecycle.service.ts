@@ -35,6 +35,8 @@ const ORG_MODELS = [
   'impersonationSession',
   'organizationMember',
   'invite',
+  'entitlement',
+  'orgLifecycleEvent',
 ] as const;
 
 // Flock-child models — scoped transitively via flockId.

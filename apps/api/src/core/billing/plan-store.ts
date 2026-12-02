@@ -45,8 +45,8 @@ interface CacheEntry {
 
 let cache: CacheEntry | null = null;
 
-type CycleKey = keyof PlanPricing; // 'monthly' | 'cycle_3mo' | 'annual'
-const CYCLES: CycleKey[] = ['monthly', 'cycle_3mo', 'annual'];
+type CycleKey = keyof PlanPricing; // 'monthly' | 'cycle_3mo' | 'annual' | 'pass_7d'
+const CYCLES: CycleKey[] = ['monthly', 'cycle_3mo', 'annual', 'pass_7d'];
 
 /** Normalise a plans.ts Plan into the StoredPlan shape. */
 function fromStatic(plan: Plan): StoredPlan {
@@ -73,6 +73,7 @@ function fromDb(row: any): StoredPlan {
     monthly: { ZMW: 0, BWP: 0, USD: 0 },
     cycle_3mo: { ZMW: 0, BWP: 0, USD: 0 },
     annual: { ZMW: 0, BWP: 0, USD: 0 },
+    pass_7d: { ZMW: 0, BWP: 0, USD: 0 },
   };
   for (const p of row.prices ?? []) {
     const cycle = p.billingCycle as CycleKey;
@@ -168,7 +169,7 @@ export async function getPlanByCode(
 export async function getPrice(
   prisma: PrismaClient,
   planCode: string,
-  billingCycle: 'monthly' | 'cycle_3mo' | 'annual',
+  billingCycle: keyof PlanPricing,
   currency: string,
 ): Promise<number> {
   const plan = await getPlanByCode(prisma, planCode);

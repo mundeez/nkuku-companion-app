@@ -174,6 +174,15 @@ model Organization {
   // is Day 0 (raw elapsed-days display). Display-only; internal logic stays
   // 0-based everywhere.
   hatchDayConvention           String    @default("day1") @map("hatch_day_convention") @db.VarChar(10)
+  // Free-cycle monetization (docs/designs/free-cycle-monetization.md):
+  // activation-anchored trial, one picked flock per free_cycle, setup-state
+  // hygiene timestamps. See design doc for semantics.
+  firstFlockActivatedAt        DateTime? @map("first_flock_activated_at") @db.Timestamptz(6)
+  freeCycleFlockId             String?   @map("free_cycle_flock_id") @db.Uuid
+  freeCyclePickCount           Int       @default(0) @map("free_cycle_pick_count")
+  setupWarnedAt                DateTime? @map("setup_warned_at") @db.Timestamptz(6)
+  archivedAt                   DateTime? @map("archived_at") @db.Timestamptz(6)
+  lastActiveAt                 DateTime? @map("last_active_at") @db.Timestamptz(6)
 
   members                      OrganizationMember[]
   invites                      Invite[]
@@ -196,6 +205,9 @@ model Organization {
   tenantOverrides              TenantOverride[]
   supportTickets               SupportTicket[]
   commsLogs                    CommsLog[]
+  entitlements                 Entitlement[]
+  lifecycleEvents              OrgLifecycleEvent[]
+  freeCycleFlock               BroilerFlock?               @relation("OrgFreeCycleFlock", fields: [freeCycleFlockId], references: [id], onDelete: SetNull)
   defaultVaccinationSchedule   VaccinationSchedule?          @relation("OrgDefaultVaccinationSchedule", fields: [defaultVaccinationScheduleId], references: [id], onDelete: SetNull)
 
   @@map("organizations")
@@ -266,6 +278,7 @@ enum BillingCycle {
   monthly
   cycle_3mo
   annual
+  pass_7d // 7-day tier pass — PlanPrice/Invoice rows only; no Subscription carries it
 }
 
 enum SubscriptionStatus {
@@ -296,6 +309,10 @@ model Invoice {
   provider       String        @default("flutterwave") @db.VarChar(30) // flutterwave | lenco | dpo
   providerRef    String?       @unique @map("provider_ref") @db.VarChar(100) // provider tx ref
   paymentLink    String?       @map("payment_link") @db.Text // provider checkout URL
+  // Free-cycle tier pass: {entitlementPlanCode, entitlementKind} for
+  // billingCycle='pass_7d' invoices — planCode='tier_pass_7d' doesn't encode
+  // the purchased tier, so the tier carrier lives here.
+  metadata       Json?
   remindersSent  Int           @default(0) @map("reminders_sent") // dunning bitmask: 1=T-7, 2=T-1, 4=T+1, 8=T+5
   lastReminderAt DateTime?     @map("last_reminder_at") @db.Timestamptz(6)
   createdAt      DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
@@ -304,10 +321,49 @@ model Invoice {
   subscription  Subscription   @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
   organization  Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   paymentEvents PaymentEvent[]
+  entitlements  Entitlement[]
 
   @@index([organizationId])
   @@index([subscriptionId])
   @@map("invoices")
+}
+
+// A time-boxed grant of a plan tier's features/limits without a subscription —
+// currently only 7-day tier passes (kind='tier_pass_7d'). Granted by the
+// processPaymentEvent entitlement branch on pass_7d invoice payment; revoked
+// on refund/chargeback. invoiceId @unique makes webhook retries idempotent.
+// One-active-pass-per-org is enforced in the service layer (temporal
+// uniqueness isn't expressible as a Prisma/SQL index predicate).
+model Entitlement {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  kind           String   @db.VarChar(50) // tier_pass_7d
+  planCode       String   @map("plan_code") @db.VarChar(30) // tier granted
+  expiresAt      DateTime @map("expires_at") @db.Timestamptz(6)
+  invoiceId      String?  @unique @map("invoice_id") @db.Uuid
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  invoice      Invoice?     @relation(fields: [invoiceId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, kind, expiresAt])
+  @@map("entitlements")
+}
+
+// Analytics sink for org lifecycle transitions (trial_started,
+// free_cycle_entered, pass_purchased, pass_expired, paid, suspended,
+// archived, ...). Included in DPA personal-data export + org purge scope.
+model OrgLifecycleEvent {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  event          String   @db.VarChar(50)
+  metadata       Json?
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, createdAt])
+  @@map("org_lifecycle_events")
 }
 
 enum InvoiceStatus {
@@ -836,6 +892,7 @@ model BroilerFlock {
   feedBags             FeedBag[]
   vaccinationSchedule  VaccinationSchedule?  @relation("FlockVaccinationSchedule", fields: [vaccinationScheduleId], references: [id], onDelete: SetNull)
   chickAdditions       FlockChickAddition[]
+  freeCycleOrgs        Organization[]       @relation("OrgFreeCycleFlock")
 
   @@index([breedId, status])
   @@index([supplierId])

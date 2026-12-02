@@ -5,7 +5,7 @@
 // remains the seed source, the type authority, and the offline fallback.
 // See docs/MONETIZATION_PLAN.md for the approved pricing decisions.
 
-export type PlanCode = 'trial' | 'basic' | 'grower' | 'business' | 'enterprise';
+export type PlanCode = 'trial' | 'basic' | 'grower' | 'business' | 'enterprise' | 'free_cycle';
 
 /**
  * Retired plan codes that still appear on legacy rows. Resolution order
@@ -30,6 +30,11 @@ export interface PlanPricing {
   monthly: { ZMW: number; BWP: number; USD: number };
   cycle_3mo: { ZMW: number; BWP: number; USD: number }; // per 3-month cycle
   annual: { ZMW: number; BWP: number; USD: number };
+  // 7-day tier pass (free_cycle orgs only) — formula:
+  // ceil(monthly ÷ 4.33 × 1.25). Stored under BillingCycle 'pass_7d' —
+  // NEVER under 'monthly' (would corrupt getPrice()). Zeros = no pass
+  // offered for that tier (trial/enterprise/free_cycle).
+  pass_7d: { ZMW: number; BWP: number; USD: number };
 }
 
 export interface Plan {
@@ -56,6 +61,7 @@ export const PLANS: Record<PlanCode, Plan> = {
       monthly: { ZMW: 0, BWP: 0, USD: 0 },
       cycle_3mo: { ZMW: 0, BWP: 0, USD: 0 },
       annual: { ZMW: 0, BWP: 0, USD: 0 },
+      pass_7d: { ZMW: 0, BWP: 0, USD: 0 },
     },
     limits: {
       maxActiveFlocks: -1,
@@ -91,6 +97,7 @@ export const PLANS: Record<PlanCode, Plan> = {
       monthly: { ZMW: 150, BWP: 55, USD: 8 },
       cycle_3mo: { ZMW: 400, BWP: 150, USD: 22 },
       annual: { ZMW: 1500, BWP: 550, USD: 80 },
+      pass_7d: { ZMW: 44, BWP: 16, USD: 3 }, // ceil(monthly ÷ 4.33 × 1.25)
     },
     limits: {
       maxActiveFlocks: 12,
@@ -117,6 +124,7 @@ export const PLANS: Record<PlanCode, Plan> = {
       monthly: { ZMW: 250, BWP: 95, USD: 12 },
       cycle_3mo: { ZMW: 650, BWP: 250, USD: 32 },
       annual: { ZMW: 2500, BWP: 950, USD: 120 },
+      pass_7d: { ZMW: 73, BWP: 28, USD: 4 },
     },
     limits: {
       maxActiveFlocks: -1,
@@ -146,6 +154,7 @@ export const PLANS: Record<PlanCode, Plan> = {
       monthly: { ZMW: 800, BWP: 300, USD: 40 },
       cycle_3mo: { ZMW: 2100, BWP: 800, USD: 105 },
       annual: { ZMW: 8000, BWP: 3000, USD: 400 },
+      pass_7d: { ZMW: 231, BWP: 87, USD: 12 },
     },
     limits: {
       maxActiveFlocks: -1,
@@ -180,6 +189,7 @@ export const PLANS: Record<PlanCode, Plan> = {
       monthly: { ZMW: 0, BWP: 0, USD: 0 }, // custom-quoted
       cycle_3mo: { ZMW: 0, BWP: 0, USD: 0 },
       annual: { ZMW: 0, BWP: 0, USD: 0 },
+      pass_7d: { ZMW: 0, BWP: 0, USD: 0 }, // enterprise is sales-assisted — no self-serve pass
     },
     limits: {
       maxActiveFlocks: -1,
@@ -210,6 +220,40 @@ export const PLANS: Record<PlanCode, Plan> = {
     isTrial: false,
     trialDays: null,
   },
+  // ── Free Cycle: post-trial free tier (docs/designs/free-cycle-monetization.md).
+  // Non-purchasable, cron-assigned. maxActiveFlocks counts *collected*
+  // flocks only (enforced by the flock gates — the pick-gate, not this
+  // number, is what makes writability singular); pending flocks are
+  // capped at 3/org by the pending-flock gate. Premium features off —
+  // basic financials/tracking only; documents/journal/GAAP require a
+  // paid plan or an active tier pass.
+  free_cycle: {
+    code: 'free_cycle',
+    name: 'Free Cycle',
+    description: 'Ad-supported free tier — manage one flock cycle at a time',
+    pricing: {
+      monthly: { ZMW: 0, BWP: 0, USD: 0 },
+      cycle_3mo: { ZMW: 0, BWP: 0, USD: 0 },
+      annual: { ZMW: 0, BWP: 0, USD: 0 },
+      pass_7d: { ZMW: 0, BWP: 0, USD: 0 }, // orgs ON free_cycle buy passes for OTHER tiers
+    },
+    limits: {
+      maxActiveFlocks: 1, // collected flocks only — see note above
+      maxUsers: 1,
+      maxCyclesHistory: -1,
+      maxDocumentsPerRecord: 0,
+      features: [
+        'core_tracking',
+        'disease_db',
+        'basic_alerts',
+        'basic_financials',
+      ],
+    },
+    isSelfServe: false,
+    sortOrder: 1,
+    isTrial: false,
+    trialDays: null,
+  },
 };
 
 /** Canonical codes + legacy aliases — for subscription planCode filters. */
@@ -236,7 +280,7 @@ export function getPlan(code: string): Plan | undefined {
   return resolved ? PLANS[resolved] : undefined;
 }
 
-export function getPlanPrice(planCode: PlanCode | string, billingCycle: 'monthly' | 'cycle_3mo' | 'annual', currency: string): number {
+export function getPlanPrice(planCode: PlanCode | string, billingCycle: keyof PlanPricing, currency: string): number {
   const resolved = resolvePlanCode(planCode);
   const plan = resolved ? PLANS[resolved] : undefined;
   if (!plan) return 0;
