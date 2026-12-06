@@ -1,5 +1,40 @@
 # Changelog
 
+## [1.62.0] — 2026-12-06
+
+### Free-cycle monetization — Phase 2: billing core
+
+Phase 2 of `docs/designs/free-cycle-monetization.md` — monetizes the
+post-trial free cycle with 7-day tier passes and ships the activation-anchored
+trial shape behind a disabled-by-default flag. Also includes a security-audit
+hardening pass.
+
+- **7-day tier passes** — `POST /api/v1/billing/pass/purchase` and
+  `GET /api/v1/billing/pass/status` for `free_cycle` orgs. Purchases create an
+  invoice with `planCode='tier_pass_7d'` and `billingCycle='pass_7d'`, carry
+  the pass as `Invoice.metadata`, and grant an `Entitlement` on payment.
+  Refund/chargeback revokes the entitlement; a duplicate settlement for the
+  same pass extends it rather than double-granting.
+- **Pass-aware feature gating** — new
+  `src/core/entitlements/entitlement.service.ts`; `feature-gate.ts` gains
+  pass-aware `effectiveTierCode` / `effectiveTierLimits` /
+  `effectivePlanFeatures`, and `requireFeature` + `checkDocumentLimit` now
+  resolve through them so an active pass lifts limits without changing the
+  org's plan.
+- **Activation-anchored trial shape** — new trial lifecycle behind
+  `ACTIVATION_TRIAL_ENABLED` (seeds DISABLED — enable only after the
+  `/collect` endpoint and archive sweep ship).
+- **Daily cron** — expired activated trials transition to `free_cycle`
+  (10-week outer bound, default pick); termination on picked-flock
+  completion/cancel/sale or outer-bound+4wk; `free_cycle` orgs are exempt
+  from renewal invoicing.
+- **`remove_ads_addon` retired** — `ADDON_RETIRED`; honored until
+  `currentPeriodEnd` for existing subscribers.
+- **Staff admin** — platform plan-price endpoint accepts the `pass_7d` cycle.
+- **Tests** — +12 integration tests in `free-cycle-billing.test.ts`; 569
+  green.
+- **Version** — mobile pubspec bumped to `1.62.0+167`.
+
 ## [1.61.0] — 2026-12-02
 
 ### Free-cycle monetization — Phase 1: schema foundation
