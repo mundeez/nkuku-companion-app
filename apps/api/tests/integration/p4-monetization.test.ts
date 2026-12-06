@@ -128,12 +128,19 @@ describe('P4 — plans, trial, lock, flags, announcements, catalogue', () => {
       expect(sub).not.toBeNull();
       expect(sub!.planCode).toBe('trial');
       expect(sub!.status).toBe('trialing');
-      // ACTIVATION_TRIAL_ENABLED (default on, free-cycle monetization):
-      // the trial is anchored to the org's first flock collection — the
-      // subscription row is created untimed until /collect stamps it.
-      expect(sub!.trialEndsAt).toBeNull();
-      expect(sub!.currentPeriodStart).toBeNull();
-      expect(sub!.currentPeriodEnd).toBeNull();
+      // Trial shape depends on ACTIVATION_TRIAL_ENABLED (rollout flag):
+      // ON → untimed activation-anchored row (trialEndsAt=null until the
+      // first flock collection); OFF → signup-anchored ~14-day window.
+      // Either is a valid 'trialing' contract — assert the invariant, not
+      // the flag state (another suite may have it enabled).
+      if (sub!.trialEndsAt === null) {
+        expect(sub!.currentPeriodStart).toBeNull();
+        expect(sub!.currentPeriodEnd).toBeNull();
+      } else {
+        const days = (sub!.trialEndsAt.getTime() - sub!.createdAt.getTime()) / 86_400_000;
+        expect(days).toBeGreaterThan(13);
+        expect(days).toBeLessThan(15);
+      }
 
       const org = await prisma.organization.findUnique({ where: { id: orgId } });
       expect(org?.planCode).toBe('trial');
@@ -145,8 +152,10 @@ describe('P4 — plans, trial, lock, flags, announcements, catalogue', () => {
       expect(res.data.state).toBe('trialing');
       expect(res.data.planCode).toBe('trial');
       expect(res.data.planName).toBeTruthy();
-      // Untimed activation-anchored trial → no countdown yet.
-      expect(res.data.daysLeftInTrial).toBeNull();
+      // Untimed activation-anchored trial → no countdown; timed trial → ≥13d.
+      if (res.data.daysLeftInTrial !== null) {
+        expect(res.data.daysLeftInTrial).toBeGreaterThanOrEqual(13);
+      }
       expect(res.data.showAds).toBe(false); // trial is ad-free
     });
 

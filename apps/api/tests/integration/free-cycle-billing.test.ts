@@ -46,11 +46,13 @@ async function newestSubscription(orgId: string) {
 
 describe('Free-cycle billing core', () => {
   beforeAll(async () => {
-    // Ensure the activation-trial flag exists (seed-plans upserts it; the
-    // test DB may predate that seed — this is idempotent).
+    // Force the activation-trial flag ON for this file (seed default is
+    // OFF until the collect endpoint + archive sweep ship — see
+    // seed-plans.ts). update: (not update:{}) so a stale row can't keep
+    // it disabled; afterAll restores the safe default.
     await prisma.featureFlag.upsert({
       where: { key: 'ACTIVATION_TRIAL_ENABLED' },
-      update: {},
+      update: { enabledByDefault: true },
       create: {
         key: 'ACTIVATION_TRIAL_ENABLED',
         description: 'test',
@@ -62,6 +64,10 @@ describe('Free-cycle billing core', () => {
   });
 
   afterAll(async () => {
+    await prisma.featureFlag.updateMany({
+      where: { key: 'ACTIVATION_TRIAL_ENABLED' },
+      data: { enabledByDefault: false },
+    });
     await prisma.$disconnect();
   });
 
@@ -70,7 +76,7 @@ describe('Free-cycle billing core', () => {
       // The flag cache is per-process with a 60s TTL — poll briefly in case
       // the API loaded its cache before the upsert above.
       let sub: any = null;
-      for (let attempt = 0; attempt < 15; attempt++) {
+      for (let attempt = 0; attempt < 24; attempt++) {
         const reg = await registerUser(`trial-${Date.now()}-${attempt}`);
         expect(reg.accessToken).toBeTruthy();
         sub = await newestSubscription(reg.organization.id);
@@ -83,7 +89,7 @@ describe('Free-cycle billing core', () => {
       expect(sub.trialEndsAt).toBeNull();
       expect(sub.currentPeriodStart).toBeNull();
       expect(sub.currentPeriodEnd).toBeNull();
-    }, 120000);
+    }, 150000);
   });
 
   describe('tier pass purchase + entitlement', () => {
@@ -188,6 +194,49 @@ describe('Free-cycle billing core', () => {
       }, token);
       expect(res.status).toBe(400);
       expect(res.data.error).toBe('PASS_ALREADY_ACTIVE');
+    });
+
+    it('extends the active pass when a duplicate payable invoice settles', async () => {
+      // A second pass invoice paid while one is active must not leave the
+      // customer paid-but-ungranted — the running pass extends instead.
+      const sub = await newestSubscription(orgId);
+      const dupRef = `dup-pass-${Date.now()}`;
+      await prisma.invoice.create({
+        data: {
+          organizationId: orgId,
+          subscriptionId: sub!.id,
+          invoiceNumber: `INV-DUP-${Date.now()}`,
+          planCode: 'tier_pass_7d',
+          billingCycle: 'pass_7d',
+          amountDue: 44,
+          amountPaid: 0,
+          currency: 'ZMW',
+          status: 'open',
+          periodStart: new Date(),
+          periodEnd: new Date(Date.now() + 7 * 86400000),
+          dueDate: new Date(Date.now() + 3 * 86400000),
+          provider: 'flutterwave',
+          providerRef: dupRef,
+          metadata: { entitlementPlanCode: 'basic', entitlementKind: ENTITLEMENT_KIND_TIER_PASS },
+        },
+      });
+
+      const before = await prisma.entitlement.findUnique({ where: { invoiceId: passInvoice.id } });
+      const result = await processPaymentEvent(prisma, { txRef: dupRef });
+      expect(result.success).toBe(true);
+
+      // Still exactly one entitlement row for the org's pass — extended.
+      const ents = await prisma.entitlement.findMany({
+        where: { organizationId: orgId, kind: ENTITLEMENT_KIND_TIER_PASS },
+      });
+      expect(ents).toHaveLength(1);
+      expect(ents[0].id).toBe(before!.id);
+      expect(ents[0].expiresAt.getTime()).toBeGreaterThan(before!.expiresAt.getTime());
+
+      const extended = await prisma.orgLifecycleEvent.findFirst({
+        where: { organizationId: orgId, event: 'pass_extended' },
+      });
+      expect(extended).toBeTruthy();
     });
 
     it('revokes the entitlement on a refund event', async () => {

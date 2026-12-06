@@ -335,7 +335,9 @@ export async function subscribeToPlan(prisma: PrismaClient, params: {
  * Guards: org must be on an ACTIVE free_cycle subscription; tier must be a
  * self-serve paid plan with pass_7d pricing; one active pass at a time.
  * Idempotency: an still-open pass invoice for the same subscription within
- * the last 15 minutes is returned instead of creating a duplicate checkout.
+ * the last 24 hours is returned instead of creating a duplicate checkout.
+ * (Older abandoned checkouts don't block a new purchase — a stale payment
+ * link paid alongside a newer one is handled by pass-extension on grant.)
  */
 export async function purchaseTierPass(prisma: PrismaClient, params: {
   organizationId: string;
@@ -532,27 +534,41 @@ export async function processPaymentEvent(prisma: PrismaClient, params: {
   const isPassInvoice = invoice.billingCycle === 'pass_7d';
   const isRefundEvent = !!eventType && /refund|chargeback/i.test(eventType);
   if (isPassInvoice && isRefundEvent) {
-    await prisma.paymentEvent.create({
-      data: {
-        invoiceId: invoice.id,
-        provider: invoice.provider,
-        providerRef: txRef,
-        providerTxnId: txnId || null,
-        amount: invoice.amountPaid || invoice.amountDue,
-        currency: invoice.currency,
-        status: 'refunded',
-        rawPayload: rawPayload || null,
-      },
+    // Only a SETTLED invoice can be refunded — a refund event on an open
+    // pass invoice is recorded for audit but revokes nothing (the invoice
+    // can still be paid and grant normally afterward).
+    const alreadyRefunded = await prisma.paymentEvent.findFirst({
+      where: { invoiceId: invoice.id, status: 'refunded' },
+      select: { id: true },
     });
-    await revokeEntitlementForInvoice(prisma, invoice.id);
-    await prisma.orgLifecycleEvent.create({
-      data: {
-        organizationId: invoice.organizationId,
-        event: 'pass_revoked',
-        metadata: { invoiceId: invoice.id, eventType },
-      },
-    });
-    return { success: true, invoice, message: 'Pass entitlement revoked' };
+    if (!alreadyRefunded) {
+      await prisma.paymentEvent.create({
+        data: {
+          invoiceId: invoice.id,
+          provider: invoice.provider,
+          providerRef: txRef,
+          providerTxnId: txnId || null,
+          amount: invoice.amountPaid || invoice.amountDue,
+          currency: invoice.currency,
+          status: 'refunded',
+          rawPayload: rawPayload || null,
+        },
+      });
+    }
+    if (invoice.status === 'paid') {
+      await revokeEntitlementForInvoice(prisma, invoice.id);
+      if (!alreadyRefunded) {
+        await prisma.orgLifecycleEvent.create({
+          data: {
+            organizationId: invoice.organizationId,
+            event: 'pass_revoked',
+            metadata: { invoiceId: invoice.id, eventType },
+          },
+        });
+      }
+      return { success: true, invoice, message: 'Pass entitlement revoked' };
+    }
+    return { success: true, invoice, message: 'Refund event recorded (invoice not paid)' };
   }
 
   // Idempotency: if invoice is already paid, don't process again
@@ -635,20 +651,43 @@ export async function processPaymentEvent(prisma: PrismaClient, params: {
     // subscription row must never be touched by a pass payment.
     if (isPassInvoice) {
       const meta = (invoice.metadata && typeof invoice.metadata === 'object' ? invoice.metadata : {}) as Record<string, any>;
-      await grantEntitlement(prisma, {
-        organizationId: invoice.organizationId,
-        kind: meta.entitlementKind || ENTITLEMENT_KIND_TIER_PASS,
-        planCode: meta.entitlementPlanCode,
-        expiresAt: invoice.periodEnd,
-        invoiceId: invoice.id,
-      });
-      await prisma.orgLifecycleEvent.create({
-        data: {
+      // A stale payment link paid after the invoice window would grant an
+      // already-expired entitlement — honor a fresh 7 days instead.
+      const grantExpiry =
+        invoice.periodEnd && invoice.periodEnd > new Date() ? invoice.periodEnd : addDays(new Date(), 7);
+      try {
+        await grantEntitlement(prisma, {
           organizationId: invoice.organizationId,
-          event: 'pass_purchased',
-          metadata: { invoiceId: invoice.id, planCode: meta.entitlementPlanCode ?? null },
-        },
-      });
+          kind: meta.entitlementKind || ENTITLEMENT_KIND_TIER_PASS,
+          planCode: meta.entitlementPlanCode,
+          expiresAt: grantExpiry,
+          invoiceId: invoice.id,
+        });
+        await prisma.orgLifecycleEvent.create({
+          data: {
+            organizationId: invoice.organizationId,
+            event: 'pass_purchased',
+            metadata: { invoiceId: invoice.id, planCode: meta.entitlementPlanCode ?? null },
+          },
+        });
+      } catch (err: any) {
+        if (err?.message !== 'PASS_ALREADY_ACTIVE') throw err;
+        // A second payable pass invoice settled while a pass is active —
+        // extend the running pass rather than leave the customer
+        // paid-but-ungranted. The active pass keeps its (better-or-equal)
+        // tier; only the window extends.
+        const active = await getActiveEntitlement(prisma, invoice.organizationId, ENTITLEMENT_KIND_TIER_PASS);
+        if (active && grantExpiry > active.expiresAt) {
+          await prisma.entitlement.update({ where: { id: active.id }, data: { expiresAt: grantExpiry } });
+        }
+        await prisma.orgLifecycleEvent.create({
+          data: {
+            organizationId: invoice.organizationId,
+            event: 'pass_extended',
+            metadata: { invoiceId: invoice.id, planCode: meta.entitlementPlanCode ?? null },
+          },
+        });
+      }
       return { success: true, invoice, message: 'Pass activated' };
     }
 
