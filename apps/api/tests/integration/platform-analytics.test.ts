@@ -50,11 +50,16 @@ describe('Platform analytics (P5)', () => {
     });
     tenantToken = (await res.json()).accessToken;
 
-    // Trigger the rollup and wait for today's row to materialise.
+    // Trigger the rollup and wait for today's row to count THIS signup.
+    // The cron endpoint fires ASYNC (202) and same-day rows persist across
+    // suite runs — wait for signups to increase past the pre-trigger
+    // baseline, not merely for the row to exist.
+    const before = await prisma.platformDailyStats.findUnique({ where: { statDate: todayUtc() } });
+    const baseline = before?.signups ?? 0;
     await post(`/api/v1/platform/ops/cron/platform_analytics/run`, {}, superToken);
     const ok = await waitFor(async () => {
       const row = await prisma.platformDailyStats.findUnique({ where: { statDate: todayUtc() } });
-      return !!row;
+      return !!row && row.signups >= baseline + 1;
     });
     expect(ok).toBe(true);
   }, 45_000);
