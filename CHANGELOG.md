@@ -1,5 +1,46 @@
 # Changelog
 
+## [1.64.0] — 2026-12-06
+
+### Free-cycle monetization — Phase 4: UX surfaces
+
+Phase 4 of `docs/designs/free-cycle-monetization.md` — surfaces the
+free-cycle lifecycle (pick, pending, minimal-write, archived, pass) to users
+on web and mobile. No backend changes; consumes the Phase 3 gates.
+
+- **New free-cycle web components** (`apps/web/src/components/free-cycle/`):
+  `CollectFlockToggle` (mark-as-collected + un-collect), `PickFlockDialog` +
+  pick button, `PendingFlockNotice`, `MinimalWriteBadge`, and
+  `SetupArchiveBanner` (mounted beside `TrialBanner`).
+- **OrgAccess lifecycle fields + API helpers** — `client.ts` `OrgAccess`
+  gains `lifecycleState`/`freeCycle*`/`minimalWrite`/`setupWarnedAt`/
+  `archivedAt`/`activePass`; new helpers `collectFlock`, `uncollectFlock`,
+  `pickFreeCycleFlock`, `purchaseTierPass`, `getPassStatus`.
+  `notifyIfPlanLimit` now dispatches `nkuku:org-gate` events for
+  `PENDING_FLOCK`, `FLOCK_NOT_PICKED`, `MINIMAL_WRITE`, `ORG_ARCHIVED`,
+  `SETUP_INCOMPLETE`, `PICK_LOCKED`, `UNCOLLECT_WINDOW_CLOSED`.
+- **Org-gate 402 dialog** — `UpgradePromptProvider` gains a third dialog for
+  org-gate 402s with a 7-day pass CTA (`/billing?pass=1`) on
+  `MINIMAL_WRITE`/`FLOCK_NOT_PICKED`.
+- **Flock pages** — detail header gains collect toggle, pick button,
+  minimal-write badge, and pending notice; flock list page gains pick
+  button.
+- **Pricing & billing** — activation-anchored trial + Free Cycle copy;
+  `free_cycle` hidden from plan grids; per-tier 7-day pass pricing line and
+  Free Cycle card; `remove_ads_addon` retired from the UI; 7-day tier-pass
+  purchase section (free_cycle/minimal_write only) with lifecycle banners
+  and `?pass=1` deep-link scroll.
+- **Mobile** — `OrgAccess` model gains all lifecycle fields +
+  `isFreeCycle`/`isMinimalWrite`/`isArchived` getters; `collectFlock`/
+  `uncollectFlock` service methods; flock-detail pending card with collect
+  confirm, Free Cycle badge on picked flock, non-picked read-only banner
+  with web deep-link, minimal-write banner, and record-entry FAB gating
+  (welfare tabs stay writable; pending flock blocks all record entry);
+  `FreeCycleBadge` on dashboard; locked screen mentions the 7-day pass;
+  `upgrade_sheet` distinguishes org-gate 402s from plan limits. No mobile
+  pick/purchase UI — web deep-links per spec.
+- **Version** — mobile pubspec bumped to `1.64.0+169`.
+
 ## [1.63.0] — 2026-12-06
 
 ### Free-cycle monetization — Phase 3: gates & enforcement
