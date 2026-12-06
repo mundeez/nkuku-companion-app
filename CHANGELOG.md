@@ -1,5 +1,32 @@
 # Changelog
 
+## [1.65.0] — 2026-12-06
+
+### Free-cycle monetization — Phase 5: rollout
+
+Phase 5 of `docs/designs/free-cycle-monetization.md` — activates
+activation-anchored trials for new signups and closes out the program.
+
+- **`ACTIVATION_TRIAL_ENABLED` flipped to `enabled_by_default=true`** on
+  the dev database (shared-postgres/nkuku_db) — safe now that collect,
+  the pending allowlist, pick enforcement, minimal-write tail, and the
+  archive sweep are all live (v1.63.0/v1.64.0). Flag cache TTL ~60s.
+  Rollback without redeploy: set `enabled_by_default=false` — in-flight
+  untimed trials are unaffected either way since the cron already
+  handles null `trialEndsAt`.
+- **Design doc rollout-status section** — version map (v1.61.0–v1.64.0),
+  prod flip SQL (`UPDATE feature_flags SET enabled_by_default=true WHERE
+  key='ACTIVATION_TRIAL_ENABLED'`), flag-cache note, rollback path, and
+  ops/analytics review points (`OrgLifecycleEvent` conversion sink,
+  `remove_ads_addon` retirement timeline).
+- **AGENTS.md flag note** updated to reflect the enabled state since
+  v1.65.0.
+- **No code changes** — documentation + flag-state rollout only.
+
+This completes the free-cycle monetization program (v1.61.0–v1.65.0).
+
+- **Version** — mobile pubspec bumped to `1.65.0+170`.
+
 ## [1.64.0] — 2026-12-06
 
 ### Free-cycle monetization — Phase 4: UX surfaces
