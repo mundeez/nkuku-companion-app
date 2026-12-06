@@ -414,3 +414,24 @@ Phase 4b infrastructure is reused unchanged: `AdCampaign`/`AdEvent`, `/ads/serve
 *   **Build**: `docker compose up --build -d`; `curl localhost:30001/health`; `pnpm build` (web); `flutter analyze` (mobile).
 *   **Manual smoke**: register → pending flock (verify allowed/blocked actions + message) → Mark as collected (trial starts) → expire trial → free_cycle pick/gates/ads → buy tier pass → expiry → complete flock → lock + minimal-write; plus never-activated expiry → suspend path.
 *   **Test count**: suite green; new unit + integration suites added per items 23–24 (exact assertion count set at implementation time).
+---
+
+## Rollout status (Phase 5 — v1.65.0)
+
+All implementation items (1–27) shipped across v1.61.0–v1.64.0:
+
+| Version | Scope |
+|---|---|
+| v1.61.0 | Schema/migration, `free_cycle` plan, `pass_7d` pricing, Entitlement/OrgLifecycleEvent tables, `firstFlockActivatedAt` backfill |
+| v1.62.0 | Billing core: untimed-trial shape (flag-gated), cron free_cycle transitions + termination, pass purchase/status endpoints, entitlement service, refund revocation, pass-aware tier resolution |
+| v1.63.0 | Gates & enforcement: collect/uncollect, pending allowlist, pick endpoint + pick gate, minimal-write, ad-policy matrix, archive sweep, lastActiveAt, security hardening |
+| v1.64.0 | Web + mobile UX: collect toggle, pick dialog, pending/minimal-write/archive surfaces, pass purchase cards, mobile read-only states + deep-links |
+
+**Flag flip:** `ACTIVATION_TRIAL_ENABLED` set `enabled_by_default=true` on the dev database (shared-postgres/nkuku_db) at v1.65.0 — safe now that collect, the pending allowlist, pick enforcement, minimal-write tail, and the archive sweep are all live. Flag cache TTL is ~60s. Rollback without redeploy: set `enabled_by_default=false` (signup-anchored trials resume for NEW signups; in-flight untimed trials are unaffected either way since the cron already handles null `trialEndsAt`).
+
+**Production rollout:** on the prod VPS (`docker-compose.prod.yml`), apply the same flag flip post-deploy: `UPDATE feature_flags SET enabled_by_default=true WHERE key='ACTIVATION_TRIAL_ENABLED';` — or via the platform console feature-flags surface if exposed. Verify with a fresh signup → flock create (pending) → Mark as collected → confirm `trialEndsAt` ≈ +14d.
+
+**Ops notes:**
+- `OrgLifecycleEvent` is the analytics sink — review `free_cycle_entered`/`pass_purchased`/`paid` conversion and ad fill rate (`AdEvent` + `showAds` policy) after ~2 weeks of live traffic.
+- Pass price points are seeded per the canonical formula (`ceil(monthly ÷ 4.33 × 1.25)`); commercial review may adjust `PlanPrice` rows (`billingCycle='pass_7d'`) without code changes.
+- `remove_ads_addon` fully retires once all honored subscriptions pass `currentPeriodEnd` (cron lapses them); the add-on purchase path already returns `ADDON_RETIRED`.
