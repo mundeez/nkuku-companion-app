@@ -1,5 +1,44 @@
 # Changelog
 
+## [1.63.0] — 2026-12-06
+
+### Free-cycle monetization — Phase 3: gates & enforcement
+
+Phase 3 of `docs/designs/free-cycle-monetization.md` — enforces the free-cycle
+rules end to end: flock pick/collect lifecycle, write permissions, minimal-write
+mode, ad policy, and setup-tier archival sweep. Includes a security-audit
+hardening pass on the flock write gate.
+
+- **Collect / uncollect endpoints** — flock-level collect lifecycle for
+  `free_cycle` orgs: `POST /api/v1/broiler-flocks/:id/collect` and
+  `DELETE /api/v1/broiler-flocks/:id/collect` (uncollect), with the picked
+  flock counting as the single collected flock allowed on the free tier.
+- **Pending-flock permission set** — free-cycle orgs get a restricted
+  permission set while a flock pick is pending: only pick, view, and minimal
+  write operations are allowed; mutating ops on non-picked flocks are denied.
+- **Free-cycle pick enforcement** — `freeCyclePickCount` enforcement on flock
+  creation, plus new `POST /api/v1/organizations/free-cycle-pick` to select
+  which flock the free cycle applies to.
+- **Minimal-write mode** — `free_cycle` orgs can record only essential
+  operations (growth, feed, mortality essentials); non-essential writes are
+  rejected with a clear upgrade prompt.
+- **Ad-policy matrix** — new `resolveAdPolicy` resolves whether ads may be
+  shown per org/tier (paid tiers ad-free, free-cycle per plan features).
+- **Setup-tier default-deny + archive sweep** — orgs stuck in setup tier
+  beyond the grace window default-deny write access; a daily sweep warns at
+  90 days (`setupWarnedAt`) and archives at 180 days (`archivedAt`).
+- **`lastActiveAt` tracking** — orgs now record last activity, feeding the
+  archive sweep and pass-aware resolution.
+- **Pass-aware tier resolution** — entitlement/pass-aware tier resolution
+  extended through gates and permission checks so an active 7-day pass lifts
+  restrictions without changing the org's plan.
+- **Sale-payment gating** — recording a flock sale/payment is gated so
+  sale proceeds only count once payment is confirmed.
+- **Security hardening** — audit fixes on the flock write gate: tightened
+  permission checks and edge-case handling (see `60ac1ad`).
+- **Tests** — expanded integration coverage for free-cycle gates; suite green.
+- **Version** — mobile pubspec bumped to `1.63.0+168`.
+
 ## [1.62.0] — 2026-12-06
 
 ### Free-cycle monetization — Phase 2: billing core
