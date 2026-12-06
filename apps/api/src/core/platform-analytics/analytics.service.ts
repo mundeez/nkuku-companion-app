@@ -44,6 +44,7 @@ type FunnelJson = {
   past_due: number;
   suspended: number;
   cancelled: number;
+  freeCycle: number;
   everPaid: number;
 };
 
@@ -139,8 +140,16 @@ export async function computeDailyStats(prisma: PrismaClient, statDate: Date) {
   }
 
   // ── Movement: invoices paid on the day → new / expansion MRR ──
+  // Pass invoices (billingCycle='pass_7d') are one-off purchases, not
+  // subscriptions — excluded from MRR movement AND from the prior/last
+  // comparisons so a pass payment can't masquerade as plan revenue.
   const paidToday = await prisma.invoice.findMany({
-    where: { status: 'paid', paidAt: { gte: d0, lt: d1 }, subscription: { organizationId: { in: orgIds } } },
+    where: {
+      status: 'paid',
+      paidAt: { gte: d0, lt: d1 },
+      billingCycle: { not: 'pass_7d' },
+      subscription: { organizationId: { in: orgIds } },
+    },
     orderBy: { paidAt: 'asc' },
     select: {
       organizationId: true, planCode: true, amountPaid: true, billingCycle: true,
@@ -156,6 +165,7 @@ export async function computeDailyStats(prisma: PrismaClient, statDate: Date) {
       where: {
         organizationId: inv.organizationId,
         status: 'paid',
+        billingCycle: { not: 'pass_7d' },
         paidAt: { lt: d0 },
       },
       orderBy: { paidAt: 'desc' },
@@ -183,7 +193,7 @@ export async function computeDailyStats(prisma: PrismaClient, statDate: Date) {
   let churnedMrr = 0;
   for (const s of churned) {
     const last = await prisma.invoice.findFirst({
-      where: { organizationId: s.organizationId, status: 'paid' },
+      where: { organizationId: s.organizationId, status: 'paid', billingCycle: { not: 'pass_7d' } },
       orderBy: { paidAt: 'desc' },
       select: { amountPaid: true, billingCycle: true },
     });
@@ -198,11 +208,16 @@ export async function computeDailyStats(prisma: PrismaClient, statDate: Date) {
   });
 
   // ── Funnel snapshot ──
-  const [statusCounts, everPaid] = await Promise.all([
+  // free_cycle subs carry status='active' — count them in their own
+  // bucket so they don't inflate 'active' paying subscribers.
+  const [statusCounts, freeCycleCount, everPaid] = await Promise.all([
     prisma.subscription.groupBy({
       by: ['status'],
       where: { organizationId: { in: orgIds } },
       _count: { _all: true },
+    }),
+    prisma.subscription.count({
+      where: { organizationId: { in: orgIds }, planCode: 'free_cycle', status: 'active' },
     }),
     prisma.invoice.findMany({
       where: { status: 'paid', paidAt: { lt: d1 }, subscription: { organizationId: { in: orgIds } } },
@@ -212,10 +227,15 @@ export async function computeDailyStats(prisma: PrismaClient, statDate: Date) {
   ]);
   const funnelJson: FunnelJson = {
     trialing: 0, active: 0, past_due: 0, suspended: 0, cancelled: 0,
+    freeCycle: freeCycleCount,
     everPaid: everPaid.length,
   };
   for (const s of statusCounts) {
-    if (s.status in funnelJson) (funnelJson as any)[s.status] = s._count._all;
+    if (s.status === 'active') {
+      funnelJson.active = Math.max(0, s._count._all - freeCycleCount);
+    } else if (s.status in funnelJson) {
+      (funnelJson as any)[s.status] = s._count._all;
+    }
   }
 
   const data = {

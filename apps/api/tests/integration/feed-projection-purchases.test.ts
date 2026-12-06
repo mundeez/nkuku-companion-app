@@ -54,13 +54,13 @@ describe('Feed Projection & Purchases API', () => {
         targetWeight: 2.5,
         targetAge: 42,
         feedTransitionDay: 11,
-        chicksCollected: true,
         collectionDate: '2026-08-05',
       }),
     });
     const flock = await flockRes.json();
     expect(flock.id).toBeDefined();
     flockId = flock.id;
+    await api(`/api/v1/broiler-flocks/${flockId}/collect`, token, { method: 'POST', body: '{}' });
   });
 
   describe('GET /api/v1/broiler-flocks/:id/feed-projection', () => {
@@ -264,13 +264,13 @@ describe('Feed Projection & Purchases API', () => {
           targetWeight: 2.5,
           targetAge: 42,
           feedTransitionDay: 11,
-          chicksCollected: true,
-          collectionDate: '2026-09-05',
+            collectionDate: '2026-09-05',
         }),
       });
       const flock = await flockRes.json();
       expect(flock.id).toBeDefined();
       typeFlockId = flock.id;
+      await api(`/api/v1/broiler-flocks/${typeFlockId}/collect`, token, { method: 'POST', body: '{}' });
     });
 
     const getType = async () => {
@@ -405,13 +405,13 @@ describe('Feed Projection & Purchases API', () => {
           targetWeight: 2.5,
           targetAge: 42,
           feedTransitionDay: 11,
-          chicksCollected: true,
-          collectionDate: '2026-10-05',
+            collectionDate: '2026-10-05',
         }),
       });
       const flock = await flockRes.json();
       expect(flock.id).toBeDefined();
       stockFlockId = flock.id;
+      await api(`/api/v1/broiler-flocks/${stockFlockId}/collect`, token, { method: 'POST', body: '{}' });
 
       // Buy exactly 4 Grower bags — no consumption recorded.
       const buyRes = await api('/api/v1/feed-purchases', token, {

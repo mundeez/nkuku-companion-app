@@ -713,6 +713,13 @@ export async function processPaymentEvent(prisma: PrismaClient, params: {
           data: { planCode: invoice.planCode },
         });
       }
+      await prisma.orgLifecycleEvent.create({
+        data: {
+          organizationId: invoice.organizationId,
+          event: 'paid',
+          metadata: { invoiceId: invoice.id, planCode: invoice.planCode },
+        },
+      }).catch(() => {});
     }
 
     return { success: true, invoice, message: 'Payment processed successfully' };
@@ -905,6 +912,96 @@ export async function runDailyBillingCron(prisma: PrismaClient): Promise<{
       },
     });
     subscriptionsSuspended++;
+  }
+
+  // 3b. Pass expiry analytics — tier-pass Entitlements that lapsed in the
+  //     last ~36h get a 'pass_expired' lifecycle event (deduped on
+  //     metadata.entitlementId so a re-run can't double-write).
+  const recentlyExpiredPasses = await prisma.entitlement.findMany({
+    where: {
+      kind: ENTITLEMENT_KIND_TIER_PASS,
+      expiresAt: { lte: now, gt: addDays(now, -2) },
+    },
+    select: { id: true, organizationId: true, planCode: true, expiresAt: true },
+  });
+  for (const ent of recentlyExpiredPasses) {
+    const already = await prisma.orgLifecycleEvent.findFirst({
+      where: {
+        organizationId: ent.organizationId,
+        event: 'pass_expired',
+        metadata: { path: ['entitlementId'], equals: ent.id },
+      },
+      select: { id: true },
+    });
+    if (already) continue;
+    await prisma.orgLifecycleEvent.create({
+      data: {
+        organizationId: ent.organizationId,
+        event: 'pass_expired',
+        metadata: { entitlementId: ent.id, planCode: ent.planCode, expiresAt: ent.expiresAt.toISOString() },
+      },
+    });
+  }
+
+  // 3c. Setup-archive sweep (OQ-5): orgs that NEVER activated a flock
+  //     (firstFlockActivatedAt IS NULL) and have been inactive — measured
+  //     from lastActiveAt, falling back to createdAt for orgs that have
+  //     not logged in since the field shipped — get setupWarnedAt at ~90d
+  //     (in-app banner) and archivedAt at ~180d (authenticate() read-only;
+  //     first login self-serves reactivation). Orgs with paid access are
+  //     exempt — a paying customer mid-setup is never archived.
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const setupCandidates = await prisma.organization.findMany({
+    where: {
+      firstFlockActivatedAt: null,
+      archivedAt: null,
+      deletedAt: null,
+      isDemo: false,
+    },
+    select: { id: true, lastActiveAt: true, createdAt: true, setupWarnedAt: true },
+  });
+  for (const cand of setupCandidates) {
+    const lastActivity = cand.lastActiveAt ?? cand.createdAt;
+    const inactiveDays = (now.getTime() - lastActivity.getTime()) / DAY_MS;
+    const needsWarn = inactiveDays > 90 && !cand.setupWarnedAt;
+    const needsArchive = inactiveDays > 180;
+    if (!needsWarn && !needsArchive) continue;
+
+    // Paid-access exemption (active/past_due paid plan or live pass).
+    const [paidSub, livePass] = await Promise.all([
+      prisma.subscription.findFirst({
+        where: {
+          organizationId: cand.id,
+          planCode: { in: ['basic', 'grower', 'business', 'enterprise'] },
+          status: { in: ['active', 'past_due'] },
+        },
+        select: { id: true },
+      }),
+      prisma.entitlement.findFirst({
+        where: { organizationId: cand.id, kind: ENTITLEMENT_KIND_TIER_PASS, expiresAt: { gt: now } },
+        select: { id: true },
+      }),
+    ]);
+    if (paidSub || livePass) continue;
+
+    if (needsArchive) {
+      await prisma.organization.update({
+        where: { id: cand.id },
+        data: { archivedAt: now, setupWarnedAt: cand.setupWarnedAt ?? now },
+      });
+      await prisma.orgLifecycleEvent.create({
+        data: {
+          organizationId: cand.id,
+          event: 'archived',
+          metadata: { reason: 'setup_inactivity', inactiveDays: Math.floor(inactiveDays) },
+        },
+      });
+    } else {
+      await prisma.organization.update({
+        where: { id: cand.id },
+        data: { setupWarnedAt: now },
+      });
+    }
   }
 
   // 4. Generate recurring invoices for active paid subscriptions (plans and

@@ -45,12 +45,12 @@ describe('Bulk Operations API', () => {
         targetWeight: 2.5,
         targetAge: 42,
         feedTransitionDay: 11,
-        chicksCollected: true,
         collectionDate: '2026-07-05',
       }),
     });
     expect(res.status).toBe(200);
     flockId = res.data.id;
+    await api(`/api/v1/broiler-flocks/${flockId}/collect`, token, { method: 'POST', body: '{}' });
   });
 
   describe('Alerts bulk', () => {

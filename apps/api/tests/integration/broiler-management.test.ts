@@ -59,7 +59,6 @@ describe('Broiler Management API', () => {
           targetWeight: 2.5,
           targetAge: 42,
           feedTransitionDay: 11,
-          chicksCollected: true,
           collectionDate: '2026-06-01',
         }),
       });
@@ -68,9 +67,21 @@ describe('Broiler Management API', () => {
       expect(data.name).toBe('Test Flock Integration');
       expect(data.currentCount).toBe(500);
       expect(data.status).toBe('active');
-      expect(data.startDate).not.toBeNull();
+      // Pending flock: startDate is null until the collect transition.
+      expect(data.chicksCollected).toBe(false);
+      expect(data.startDate).toBeNull();
       expect(data.orderDate).not.toBeNull();
       flockId = data.id;
+      // Collection is a dedicated transition (POST /:id/collect).
+      const collectRes = await fetch(`${API_URL}/api/v1/broiler-flocks/${flockId}/collect`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      expect(collectRes.status).toBe(200);
+      const collected = await collectRes.json();
+      expect(collected.chicksCollected).toBe(true);
+      expect(collected.startDate).not.toBeNull();
     });
 
     it('lists flocks for the user', async () => {
@@ -157,12 +168,16 @@ describe('Broiler Management API', () => {
           targetWeight: 2.5,
           targetAge: 42,
           feedTransitionDay: 11,
-          chicksCollected: true,
           collectionDate: '2026-06-02',
         }),
       });
       expect(flockRes.status).toBe(200);
       const f = await flockRes.json();
+      await fetch(`${API_URL}/api/v1/broiler-flocks/${f.id}/collect`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: '{}',
+      });
       await fetch(`${API_URL}/api/v1/feed-records`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
@@ -193,11 +208,15 @@ describe('Broiler Management API', () => {
           targetWeight: 2.5,
           targetAge: 42,
           feedTransitionDay: 11,
-          chicksCollected: true,
           collectionDate: '2026-06-02',
         }),
       });
       const f = await flockRes.json();
+      await fetch(`${API_URL}/api/v1/broiler-flocks/${f.id}/collect`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: '{}',
+      });
       const res = await fetch(`${API_URL}/api/v1/growth-records/analysis?flockId=${f.id}`, {
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -541,7 +560,6 @@ describe('Broiler Management API', () => {
           targetWeight: 2.5,
           targetAge: 42,
           feedTransitionDay: 11,
-          chicksCollected: true,
           collectionDate: today,
         }),
       });
@@ -549,6 +567,11 @@ describe('Broiler Management API', () => {
       const data = await res.json();
       expect(data.status).toBe('active');
       alertFlockId = data.id;
+      await fetch(`${API_URL}/api/v1/broiler-flocks/${alertFlockId}/collect`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: '{}',
+      });
     });
 
     it('generates alerts including vaccination and task alerts', async () => {
@@ -605,7 +628,6 @@ describe('Broiler Management API', () => {
           breedId,
           orderDate: today,
           initialCount: 100,
-          chicksCollected: true,
           collectionDate: today,
           vaccinationScheduleId: comprehensiveId,
         }),
@@ -615,6 +637,11 @@ describe('Broiler Management API', () => {
       expect(data.vaccinationScheduleId).toBe(comprehensiveId);
       expect(data.vaccinationSchedule?.id).toBe(comprehensiveId);
       overrideFlockId = data.id;
+      await fetch(`${API_URL}/api/v1/broiler-flocks/${overrideFlockId}/collect`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: '{}',
+      });
 
       const orgRes = await fetch(`${API_URL}/api/v1/organizations/me`, {
         headers: { Authorization: `Bearer ${token}` },
@@ -644,13 +671,17 @@ describe('Broiler Management API', () => {
           breedId,
           orderDate: today,
           initialCount: 200,
-          chicksCollected: true,
           collectionDate: today,
         }),
       });
       expect(res.status).toBe(200);
       const flock = await res.json();
       orgDefaultFlockId = flock.id;
+      await fetch(`${API_URL}/api/v1/broiler-flocks/${orgDefaultFlockId}/collect`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: '{}',
+      });
 
       const sched = await fetch(`${API_URL}/api/v1/vaccination-events/schedule?flockId=${orgDefaultFlockId}`, {
         headers: { Authorization: `Bearer ${token}` },

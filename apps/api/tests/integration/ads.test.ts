@@ -57,9 +57,14 @@ describe('Advertising (Phase 4b)', () => {
     regularToken = regular.accessToken;
     regularOrgId = regular.organization.id;
 
-    // P4: new signups land on 'trial' (ad-free). The ad-serving tests
-    // need the org on the entry tier — flip its trial sub to an active
-    // 'basic' row (the tier that carries ads; 'free' is a retired alias).
+    // Free-cycle monetization: the ad surface is now the 'free_cycle'
+    // tier (house ads) — paying tiers are ad-free. Simulate an activated
+    // free_cycle org: collected flock (firstFlockActivatedAt) + active
+    // free_cycle subscription.
+    await prisma.organization.update({
+      where: { id: regularOrgId },
+      data: { planCode: 'free_cycle', firstFlockActivatedAt: new Date() },
+    });
     const sub = await prisma.subscription.findFirst({
       where: { organizationId: regularOrgId, status: { in: ['trialing', 'active'] } },
       orderBy: { createdAt: 'desc' },
@@ -67,12 +72,16 @@ describe('Advertising (Phase 4b)', () => {
     if (sub) {
       await prisma.subscription.update({
         where: { id: sub.id },
-        data: { planCode: 'basic', status: 'active', trialEndsAt: null },
+        data: { planCode: 'free_cycle', status: 'active', trialEndsAt: null },
       });
     }
+
+    // The platform-admin tenant user also needs an activated org or the
+    // setup-tier mutation gate (SETUP_INCOMPLETE) blocks campaign writes.
+    const adminOrgId = admin.organization.id;
     await prisma.organization.update({
-      where: { id: regularOrgId },
-      data: { planCode: 'basic' },
+      where: { id: adminOrgId },
+      data: { firstFlockActivatedAt: new Date() },
     });
   });
 
@@ -180,7 +189,7 @@ describe('Advertising (Phase 4b)', () => {
   });
 
   describe('GET /ads/serve — house ad selection', () => {
-    it('serves the house ad to a Basic-tier org on a matching page/placement', async () => {
+    it('serves the house ad to a free_cycle org on a matching page/placement', async () => {
       const { status, data } = await authedRequest('/api/v1/ads/serve?page=dashboard&placement=banner', {}, regularToken);
       expect(status).toBe(200);
       expect(data.source).toBe('house');
@@ -205,8 +214,9 @@ describe('Advertising (Phase 4b)', () => {
       expect(status).toBe(200);
       expect(data.source).toBe('none');
 
-      // Downgrade back to the entry tier (cancel lands on basic @ K0
-      // priceOverride — still an ad surface) for subsequent tests
+      // Downgrade back to basic @ K0 priceOverride (cancel's canonical
+      // landing) — grandfathered orgs remain an ad surface — for
+      // subsequent tests
       const cancelResult = await authedRequest('/api/v1/billing/cancel', { method: 'POST', body: '{}' }, regularToken);
       expect(cancelResult.status).toBe(200);
     });

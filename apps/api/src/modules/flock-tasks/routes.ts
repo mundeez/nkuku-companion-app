@@ -5,6 +5,7 @@ import { getOrganizationId } from '../../core/tenancy/scope.js';
 import { getLightingTemperatureScheduleForFlock } from '../../core/lighting-temperature-schedule.service.js';
 import { resolveVaccinationSchedule } from '../../core/vaccination-schedule.resolver.js';
 import { computeDailyWater, computeVaccineMixVolume, isWaterRoute } from '../../core/water-requirement.service.js';
+import { checkFlockWritable, assertFlockWritable } from '../broiler-flocks/check-flock-locked.js';
 
 const dateOrIso = z.string().datetime().or(z.string().regex(/^\d{4}-\d{2}-\d{2}$/));
 
@@ -25,6 +26,7 @@ const FlockTaskUpdateSchema = z.object({
 
 export async function buildFlockTaskModule(app: FastifyInstance) {
   const prisma = (app as any).prisma;
+  const flockLock = checkFlockWritable(prisma);
 
   app.get('/', { preHandler: [authenticate] }, async (request) => {
     const query = z.object({
@@ -60,7 +62,7 @@ export async function buildFlockTaskModule(app: FastifyInstance) {
     });
   });
 
-  app.post('/generate', { preHandler: [authenticate, requireRole('owner', 'manager')] }, async (request) => {
+  app.post('/generate', { preHandler: [authenticate, requireRole('owner', 'manager'), flockLock] }, async (request) => {
     const { flockId } = z.object({ flockId: z.string().uuid() }).parse(request.body);
     const _authUser = (request as any).authUser;
     const organizationId = getOrganizationId(request);
@@ -244,7 +246,7 @@ export async function buildFlockTaskModule(app: FastifyInstance) {
     return { generated: candidates.length, tasks };
   });
 
-  app.post('/', { preHandler: [authenticate, requireRole('owner', 'manager')] }, async (request) => {
+  app.post('/', { preHandler: [authenticate, requireRole('owner', 'manager'), flockLock] }, async (request) => {
     const data = FlockTaskCreateSchema.parse(request.body);
     const _authUser = (request as any).authUser;
     const organizationId = getOrganizationId(request);
@@ -276,6 +278,8 @@ export async function buildFlockTaskModule(app: FastifyInstance) {
       return reply.status(404).send({ error: 'NOT_FOUND' });
     }
 
+    if (await assertFlockWritable(prisma, request, reply, task.flockId)) return;
+
     const completedAt = data.isCompleted ? new Date() : data.isCompleted === false ? null : task.completedAt;
 
     const updated = await prisma.flockTask.update({
@@ -304,6 +308,8 @@ export async function buildFlockTaskModule(app: FastifyInstance) {
     if (!task || task.flock.organizationId !== organizationId) {
       return reply.status(404).send({ error: 'NOT_FOUND' });
     }
+
+    if (await assertFlockWritable(prisma, request, reply, task.flockId)) return;
 
     await prisma.flockTask.delete({ where: { id } });
     return { deleted: true };

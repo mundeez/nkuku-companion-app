@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { authenticate, requireRole } from '../auth/routes.js';
 import { getOrganizationId } from '../../core/tenancy/scope.js';
 import { bulkRateLimit } from '../../core/security/rate-limiter.js';
-import { checkFlockNotLocked, assertFlockNotCompleted } from '../broiler-flocks/check-flock-locked.js';
+import { checkFlockWritable, assertFlockWritable, evaluateFlockWrite } from '../broiler-flocks/check-flock-locked.js';
 
 const WaterRecordCreateSchema = z.object({
   flockId: z.string().uuid(),
@@ -17,7 +17,7 @@ const WaterRecordCreateSchema = z.object({
 
 export async function buildWaterRecordModule(app: FastifyInstance) {
   const prisma = (app as any).prisma;
-  const flockLock = checkFlockNotLocked(prisma);
+  const flockLock = checkFlockWritable(prisma);
 
   app.get('/', { preHandler: [authenticate] }, async (request) => {
     const { flockId } = z.object({ flockId: z.string().uuid().optional() }).parse(request.query);
@@ -127,7 +127,7 @@ export async function buildWaterRecordModule(app: FastifyInstance) {
       return reply.status(404).send({ error: 'NOT_FOUND' });
     }
 
-    if (assertFlockNotCompleted(reply, record.flock.status, (request as any).authUser?.role)) return;
+    if (await assertFlockWritable(prisma, request, reply, record.flockId)) return;
 
     const updated = await prisma.waterRecord.update({
       where: { id },
@@ -186,7 +186,7 @@ export async function buildWaterRecordModule(app: FastifyInstance) {
       return reply.status(404).send({ error: 'NOT_FOUND' });
     }
 
-    if (assertFlockNotCompleted(reply, record.flock.status, (request as any).authUser?.role)) return;
+    if (await assertFlockWritable(prisma, request, reply, record.flockId)) return;
 
     // Delete linked financial record
     const finRecord = await prisma.financialRecord.findFirst({ where: { sourceRecordId: id } });
@@ -216,15 +216,11 @@ export async function buildWaterRecordModule(app: FastifyInstance) {
       });
       const validFlockIds = new Set(flocks.map((f: any) => f.id));
 
-      // Check for completed flocks (non-owner cannot create records on completed flocks)
-      const authUser = (request as any).authUser;
-      if (authUser?.role !== 'owner') {
-        const completedFlocks = flocks.filter((f: any) => f.status === 'completed');
-        if (completedFlocks.length > 0) {
-          return reply.status(403).send({
-            error: 'FLOCK_COMPLETED',
-            message: 'Cannot create records on a completed flock. Only the owner can modify completed flocks.',
-          });
+      // Flock write gate — evaluate each unique target flock; first denial wins.
+      for (const flockId of flockIds) {
+        const decision = await evaluateFlockWrite(prisma, request, flockId);
+        if (!decision.allow) {
+          return reply.status(decision.status).send({ error: decision.error, message: decision.message });
         }
       }
 

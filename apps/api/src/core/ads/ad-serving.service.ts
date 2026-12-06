@@ -4,7 +4,7 @@
 // spend for CPM/CPC campaigns. See docs/ADVERTISING_PLAN.md.
 
 import type { PrismaClient, AdCampaign, AdPage, AdPlacement } from '@prisma/client';
-import { shouldShowAds } from '../billing/feature-gate.js';
+import { resolveAdPolicy } from './policy.js';
 
 export type AdServeResult =
   | { source: 'none' }
@@ -98,8 +98,8 @@ export async function serveAd(
 ): Promise<AdServeResult> {
   const { organizationId, page, placement } = params;
 
-  const showAds = await shouldShowAds(prisma, organizationId);
-  if (!showAds) return { source: 'none' };
+  const policy = await resolveAdPolicy(prisma, organizationId);
+  if (!policy[placement]) return { source: 'none' };
 
   const org = await prisma.organization.findUnique({ where: { id: organizationId }, select: { country: true } });
   const houseAd = await selectHouseAd(prisma, { page, placement, organizationCountry: org?.country ?? null });
@@ -131,8 +131,11 @@ export async function recordAdEvent(
 ): Promise<boolean> {
   const { campaignId, organizationId, eventType, page } = params;
 
-  const showAds = await shouldShowAds(prisma, organizationId);
-  if (!showAds) return false;
+  const policy = await resolveAdPolicy(prisma, organizationId);
+  // recordAdEvent has no placement param — the event is only reachable
+  // after a placement-specific serve, so either slot being eligible is
+  // sufficient to count it.
+  if (!policy.banner && !policy.native) return false;
 
   const campaign = await prisma.adCampaign.findUnique({ where: { id: campaignId } });
   if (!campaign) return false;

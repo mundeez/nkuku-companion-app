@@ -8,27 +8,83 @@ import type { PrismaClient } from '@prisma/client';
 import {
   getActiveTenantOverride,
   getEffectivePlanCode,
-  getEffectivePlanLimits,
   getOrCreateSubscription,
 } from './billing.service.js';
 import { resolvePlanCode, getPlan, type PlanCode } from './plans.js';
 import { getPlanByCode } from './plan-store.js';
-import { hasActiveAddon } from './addons.js';
-import { ENTITLEMENT_KIND_TIER_PASS, getActiveEntitlement } from '../entitlements/entitlement.service.js';
+import { ENTITLEMENT_KIND_TIER_PASS, getActiveEntitlement, hasActiveEntitlement } from '../entitlements/entitlement.service.js';
+import { resolveAdPolicy } from '../ads/policy.js';
 
 /**
- * Whether ads should be shown to this organization: Free tier only, and
- * only if it hasn't purchased the "remove_ads_addon". See
- * docs/ADVERTISING_PLAN.md.
+ * Whether ads should be shown to this organization — now a lookup into
+ * the per-state ad policy matrix (core/ads/policy.ts,
+ * docs/designs/free-cycle-monetization.md OQ-8). ON for free_cycle,
+ * grandfathered priceOverride=0, and locked/suspended orgs; OFF for
+ * setup/pending, trial, paying tiers, active pass/add-on, isDemo.
  */
 export async function shouldShowAds(prisma: PrismaClient, organizationId: string): Promise<boolean> {
-  const planCode = await getEffectivePlanCode(prisma, organizationId);
-  // Ads are shown on the entry tier only ('basic' — the retired 'free'
-  // resolves to it via PLAN_CODE_ALIASES). Trial is ad-free: it's a
-  // sales funnel, not an ad surface.
-  if (planCode !== 'basic') return false;
-  const adsRemoved = await hasActiveAddon(prisma, organizationId, 'remove_ads_addon');
-  return !adsRemoved;
+  const policy = await resolveAdPolicy(prisma, organizationId);
+  return policy.banner || policy.native;
+}
+
+/**
+ * Setup-tier gate (free-cycle monetization): orgs with zero collected
+ * flocks (firstFlockActivatedAt IS NULL) get a reduced mutation surface
+ * until they collect their first flock. Enforced inside authenticate()
+ * as a URL-prefix allowlist — DEFAULT DENY for unlisted mutation
+ * surfaces. Orgs with paid access (active/past_due paid plan or an
+ * active entitlement) are exempt: a paying customer mid-setup keeps
+ * full access.
+ */
+export const SETUP_TIER_EXEMPT_PREFIXES = [
+  '/api/v1/auth/',
+  '/api/v1/me',
+  '/api/v1/organizations/',
+  '/api/v1/broiler-flocks',
+  '/api/v1/billing/',
+  '/api/v1/account',
+  '/api/v1/announcements/',
+  '/api/v1/suppliers',
+  // Flock-scoped record modules — the per-flock write gate
+  // (check-flock-writable) applies the finer pending allowlist, so
+  // these must pass the coarse org-level gate first.
+  '/api/v1/mortality-events',
+  '/api/v1/feed-records',
+  '/api/v1/feed-purchases',
+  '/api/v1/feed-bags',
+  '/api/v1/water-records',
+  '/api/v1/growth-records',
+  '/api/v1/vaccination-events',
+  '/api/v1/financial-records',
+  '/api/v1/medication-records',
+  '/api/v1/environmental-records',
+  '/api/v1/flock-tasks',
+  '/api/v1/sale-records',
+];
+
+export function isSetupTierExemptPath(url: string): boolean {
+  return SETUP_TIER_EXEMPT_PREFIXES.some((p) => url.startsWith(p));
+}
+
+/**
+ * Does the org hold paid access? Active/past_due subscription on a paid
+ * plan tier, or an active tier-pass entitlement. Used to exempt paying
+ * customers from the pre-activation setup gate.
+ */
+export async function orgHasPaidAccess(prisma: PrismaClient, organizationId: string): Promise<boolean> {
+  const paidPlanCodes = ['basic', 'grower', 'business', 'enterprise'];
+  const [paidSub, pass] = await Promise.all([
+    prisma.subscription.findFirst({
+      where: {
+        organizationId,
+        planCode: { in: paidPlanCodes },
+        status: { in: ['active', 'past_due'] },
+      },
+      select: { id: true },
+    }),
+    hasActiveEntitlement(prisma, organizationId, ENTITLEMENT_KIND_TIER_PASS),
+  ]);
+  return !!paidSub || pass;
 }
 
 /**
@@ -140,6 +196,80 @@ export function requireFeature(feature: string) {
 }
 
 /**
+ * Org lifecycle payload shared by GET /organizations/me/access and
+ * GET /billing/subscription (free-cycle monetization). `state` keeps the
+ * P4 values ('active'|'trialing'|'locked') plus 'free_cycle' and
+ * 'minimal_write'; `lifecycleState` is the finer-grained machine state.
+ */
+export async function getOrgLifecycleInfo(prisma: PrismaClient, organizationId: string) {
+  const [org, sub, pass, tier] = await Promise.all([
+    prisma.organization.findUnique({
+      where: { id: organizationId },
+      select: {
+        suspendedAt: true,
+        firstFlockActivatedAt: true,
+        freeCycleFlockId: true,
+        freeCyclePickCount: true,
+        setupWarnedAt: true,
+        archivedAt: true,
+      },
+    }),
+    getOrCreateSubscription(prisma, organizationId),
+    getActiveEntitlement(prisma, organizationId, ENTITLEMENT_KIND_TIER_PASS),
+    effectiveTierCode(prisma, organizationId),
+  ]);
+
+  const freeCycleActive = tier === 'free_cycle';
+  const minimalWrite =
+    freeCycleActive && !!sub.currentPeriodEnd && sub.currentPeriodEnd.getTime() < Date.now();
+  const locked = !!org?.suspendedAt || sub.status === 'suspended' || !!org?.archivedAt;
+
+  const state = locked
+    ? 'locked'
+    : freeCycleActive
+      ? minimalWrite
+        ? 'minimal_write'
+        : 'free_cycle'
+      : sub.status === 'trialing'
+        ? 'trialing'
+        : 'active';
+
+  const lifecycleState = org?.archivedAt
+    ? 'archived'
+    : org?.suspendedAt || sub.status === 'suspended'
+      ? 'suspended'
+      : freeCycleActive
+        ? minimalWrite
+          ? 'free_cycle_minimal_write'
+          : 'free_cycle'
+        : org?.firstFlockActivatedAt == null
+          ? 'setup'
+          : sub.status === 'trialing'
+            ? 'trialing'
+            : sub.status === 'past_due'
+              ? 'past_due'
+              : 'active';
+
+  return {
+    state,
+    lifecycleState,
+    firstFlockActivatedAt: org?.firstFlockActivatedAt?.toISOString() ?? null,
+    freeCycleFlockId: org?.freeCycleFlockId ?? null,
+    freeCyclePickCount: org?.freeCyclePickCount ?? 0,
+    minimalWrite,
+    setupWarnedAt: org?.setupWarnedAt?.toISOString() ?? null,
+    archivedAt: org?.archivedAt?.toISOString() ?? null,
+    activePass: pass
+      ? {
+          planCode: pass.planCode,
+          expiresAt: pass.expiresAt.toISOString(),
+          daysRemaining: Math.max(0, Math.ceil((pass.expiresAt.getTime() - Date.now()) / 86400000)),
+        }
+      : null,
+  };
+}
+
+/**
  * Check if the organization can create a new flock (respects maxActiveFlocks limit).
  * Use as a preHandler on POST flock endpoints.
  */
@@ -148,11 +278,33 @@ export async function checkFlockLimit(request: FastifyRequest, reply: FastifyRep
   const organizationId = (request as any).authUser?.organizationId;
   if (!prisma || !organizationId) return;
 
-  const planCode = await getEffectivePlanCode(prisma, organizationId);
+  const planCode = await effectiveTierCode(prisma, organizationId);
   const plan = (await getPlanByCode(prisma, planCode)) ?? getPlan(planCode);
   if (!plan) return;
 
-  const limits = await getEffectivePlanLimits(prisma, organizationId);
+  const limits = await effectiveTierLimits(prisma, organizationId);
+
+  // Free Cycle: maxActiveFlocks counts COLLECTED flocks only and the
+  // pick-gate (check-flock-writable) — not this count — enforces
+  // writability. Pending flocks are capped at 3/org so a free_cycle org
+  // can stage re-pick candidates without collecting them.
+  if (planCode === 'free_cycle') {
+    const pendingCount = await (prisma as PrismaClient).broilerFlock.count({
+      where: { organizationId, status: 'active', chicksCollected: false },
+    });
+    if (pendingCount >= 3) {
+      return reply.status(402).send({
+        error: 'PLAN_LIMIT_REACHED',
+        message: 'Free Cycle allows up to 3 pending flocks. Collect or cancel one before creating another.',
+        limit: 'pendingFlocks',
+        current: pendingCount,
+        max: 3,
+        currentPlan: planCode,
+      });
+    }
+    return;
+  }
+
   const maxFlocks = limits.maxActiveFlocks ?? plan.limits.maxActiveFlocks;
   if (maxFlocks === -1) return; // unlimited
 
@@ -181,11 +333,11 @@ export async function checkUserLimit(request: FastifyRequest, reply: FastifyRepl
   const organizationId = (request as any).authUser?.organizationId;
   if (!prisma || !organizationId) return;
 
-  const planCode = await getEffectivePlanCode(prisma, organizationId);
+  const planCode = await effectiveTierCode(prisma, organizationId);
   const plan = (await getPlanByCode(prisma, planCode)) ?? getPlan(planCode);
   if (!plan) return;
 
-  const limits = await getEffectivePlanLimits(prisma, organizationId);
+  const limits = await effectiveTierLimits(prisma, organizationId);
   const maxUsers = limits.maxUsers ?? plan.limits.maxUsers;
   if (maxUsers === -1) return; // unlimited
 
@@ -248,10 +400,10 @@ export async function checkDocumentLimit(
  * Get the current plan limits for an organization (for display in UI).
  */
 export async function getPlanLimitsForOrg(prisma: PrismaClient, organizationId: string) {
-  const planCode = await getEffectivePlanCode(prisma, organizationId);
+  const planCode = await effectiveTierCode(prisma, organizationId);
   const plan = (await getPlanByCode(prisma, planCode)) ?? getPlan(planCode);
   const sub = await getOrCreateSubscription(prisma, organizationId);
-  const limits = await getEffectivePlanLimits(prisma, organizationId);
+  const limits = await effectiveTierLimits(prisma, organizationId);
 
   // Get current usage
   const [activeFlocks, members, pendingInvites] = await Promise.all([

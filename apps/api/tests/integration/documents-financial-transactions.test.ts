@@ -37,6 +37,12 @@ async function createTestFlock(token: string): Promise<string> {
   });
   const flock = await res.json();
   if (!flock.id) throw new Error(`Flock creation failed: ${JSON.stringify(flock)}`);
+  // Collection is a dedicated transition — pending flocks are read-only.
+  await fetch(`${API_URL}/api/v1/broiler-flocks/${flock.id}/collect`, {
+    method: 'POST',
+    headers: { ...authHeaders(token), 'Content-Type': 'application/json' },
+    body: '{}',
+  });
   return flock.id;
 }
 

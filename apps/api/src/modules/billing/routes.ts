@@ -15,7 +15,7 @@ import {
 import { ENTITLEMENT_KIND_TIER_PASS, getActiveEntitlement } from '../../core/entitlements/entitlement.service.js';
 import { verifyWebhookSignature } from '../../core/billing/flutterwave.service.js';
 import { allProvidersMock } from '../../core/billing/providers/index.js';
-import { getPlanLimitsForOrg, shouldShowAds } from '../../core/billing/feature-gate.js';
+import { getPlanLimitsForOrg, getOrgLifecycleInfo, shouldShowAds } from '../../core/billing/feature-gate.js';
 import { ADDONS, hasActiveAddon, subscribeToAddon, cancelAddon, type AddonCode } from '../../core/billing/addons.js';
 
 // P4: 'free' stays in the enum for back-compat — it aliases to 'basic'
@@ -84,13 +84,14 @@ export async function buildBillingModule(app: FastifyInstance) {
   // ── GET /subscription — current subscription + plan limits + usage ──
   app.get('/subscription', { preHandler: [authenticate] }, async (request) => {
     const organizationId = getOrganizationId(request);
-    const [info, limits, adsShown, adsRemoved] = await Promise.all([
+    const [info, limits, adsShown, adsRemoved, lifecycle] = await Promise.all([
       getSubscriptionInfo(prisma, organizationId),
       getPlanLimitsForOrg(prisma, organizationId),
       shouldShowAds(prisma, organizationId),
       hasActiveAddon(prisma, organizationId, 'remove_ads_addon'),
+      getOrgLifecycleInfo(prisma, organizationId),
     ]);
-    return { ...info, ...limits, adsShown, addons: { remove_ads_addon: adsRemoved } };
+    return { ...info, ...limits, ...lifecycle, adsShown, addons: { remove_ads_addon: adsRemoved } };
   });
 
   // ── GET /addons — list available add-ons ──

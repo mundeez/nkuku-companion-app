@@ -62,12 +62,12 @@ describe('Feed Bags lifecycle & multi-supplier attribution', () => {
         initialCount: 500,
         targetWeight: 2.5,
         targetAge: 42,
-        chicksCollected: true,
         collectionDate: '2026-11-03',
       }),
     });
     const flock = await flockRes.json();
     flockId = flock.id;
+    await api(`/api/v1/broiler-flocks/${flockId}/collect`, token, { method: 'POST', body: '{}' });
   });
 
   it('materializes individual bags when a purchase is created', async () => {

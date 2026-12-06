@@ -4,7 +4,7 @@ import { Decimal } from 'decimal.js';
 import { authenticate, requireRole } from '../auth/routes.js';
 import { getOrganizationId } from '../../core/tenancy/scope.js';
 import { AuditService } from '../../core/finance/audit.service.js';
-import { checkFlockNotLocked, assertFlockNotCompleted } from '../broiler-flocks/check-flock-locked.js';
+import { checkFlockWritable, assertFlockWritable } from '../broiler-flocks/check-flock-locked.js';
 import { JournalEngine } from '../../core/double-entry/journal.engine.js';
 import { AutoPostService } from '../../core/double-entry/auto-post.service.js';
 
@@ -342,7 +342,7 @@ function validatePaymentRules(
 export async function buildSaleRecordModule(app: FastifyInstance) {
   const prisma = (app as any).prisma;
   const audit = new AuditService(prisma);
-  const flockLock = checkFlockNotLocked(prisma);
+  const flockLock = checkFlockWritable(prisma);
   const journalEngine = new JournalEngine(prisma);
   const autoPost = new AutoPostService(journalEngine, prisma);
 
@@ -936,7 +936,7 @@ export async function buildSaleRecordModule(app: FastifyInstance) {
     // If birdCount changed, adjust the flock's currentCount by the delta.
     // Enforce the flock-completed lock for non-owners when birdCount changes.
     if (data.birdCount !== undefined && data.birdCount !== record.birdCount) {
-      if (assertFlockNotCompleted(reply, record.flock.status, (request as any).authUser?.role)) return;
+      if (await assertFlockWritable(prisma, request, reply, record.flockId)) return;
       const delta = record.birdCount - data.birdCount; // positive = birds returned to flock
       await prisma.broilerFlock.update({
         where: { id: record.flockId },
@@ -998,7 +998,7 @@ export async function buildSaleRecordModule(app: FastifyInstance) {
       return reply.status(404).send({ error: 'NOT_FOUND' });
     }
 
-    if (assertFlockNotCompleted(reply, record.flock.status, (request as any).authUser?.role)) return;
+    if (await assertFlockWritable(prisma, request, reply, record.flockId)) return;
 
     // Reverse every journal posting tied to this sale (the sale's own entry
     // plus each payment/adjustment entry) before the rows cascade away.

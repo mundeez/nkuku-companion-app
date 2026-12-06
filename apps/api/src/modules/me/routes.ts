@@ -6,7 +6,7 @@
 import type { FastifyInstance } from 'fastify';
 import { authenticate } from '../auth/routes.js';
 import { getOrganizationId } from '../../core/tenancy/scope.js';
-import { getEffectivePlanCode } from '../../core/billing/billing.service.js';
+import { effectiveTierCode } from '../../core/billing/feature-gate.js';
 import { listForOrg } from '../../core/feature-flags/flag.service.js';
 
 export async function buildMeModule(app: FastifyInstance) {
@@ -17,7 +17,8 @@ export async function buildMeModule(app: FastifyInstance) {
   // so a comp'd org sees the comp'd plan's flag set.
   app.get('/flags', { preHandler: [authenticate] }, async (request) => {
     const organizationId = getOrganizationId(request);
-    const planCode = await getEffectivePlanCode(prisma, organizationId);
+    // Pass-aware: an active tier pass evaluates flags as its tier.
+    const planCode = await effectiveTierCode(prisma, organizationId);
     const flags = await listForOrg(prisma, organizationId, planCode);
     return { flags };
   });

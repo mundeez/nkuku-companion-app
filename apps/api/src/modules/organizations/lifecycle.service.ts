@@ -216,3 +216,17 @@ export async function purgeExpiredOrganizations(
   }
   return { purged, failed };
 }
+
+/**
+ * Login activity touch (free-cycle monetization, OQ-5): refreshes
+ * Organization.lastActiveAt (drives the ~90d setup-warning / ~180d
+ * archive sweep) and clears archivedAt — the first successful login is
+ * the self-serve reactivation path for an archived org. Safe to call on
+ * every login; single-row update.
+ */
+export async function touchOrgActivityOnLogin(prisma: PrismaClient, organizationId: string) {
+  await prisma.organization.update({
+    where: { id: organizationId },
+    data: { lastActiveAt: new Date(), archivedAt: null },
+  }).catch(() => {});
+}

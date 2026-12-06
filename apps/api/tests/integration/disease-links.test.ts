@@ -64,11 +64,11 @@ describe('Phase F — disease↔flock links', () => {
       breedId,
       orderDate: daysAgo(25),
       initialCount: 200,
-      chicksCollected: true,
       collectionDate: daysAgo(21),
     }, token);
     expect(flock.status).toBe(200);
     flockId = flock.data.id;
+    await post(`/api/v1/broiler-flocks/${flockId}/collect`, {}, token);
 
     // Flock without startDate
     const young = await post('/api/v1/broiler-flocks', {
@@ -76,7 +76,6 @@ describe('Phase F — disease↔flock links', () => {
       breedId,
       orderDate: daysAgo(3),
       initialCount: 100,
-      chicksCollected: false,
     }, token);
     expect(young.status).toBe(200);
     youngFlockId = young.data.id;

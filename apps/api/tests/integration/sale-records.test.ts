@@ -36,6 +36,12 @@ async function createTestFlock(token: string, breedId: string, name: string): Pr
     }),
   });
   const flock = await res.json();
+  // Collection is a dedicated transition — pending flocks are read-only.
+  await fetch(`${API_URL}/api/v1/broiler-flocks/${flock.id}/collect`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: '{}',
+  });
   return flock.id;
 }
 

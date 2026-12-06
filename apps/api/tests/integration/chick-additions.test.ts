@@ -43,12 +43,12 @@ describe('Chick additions (hatchery extras / purchased top-ups / corrections)', 
         orderDate: '2026-11-01',
         initialCount: 100,
         chickPriceZmw: 17.5,
-        chicksCollected: true,
         collectionDate: '2026-11-03',
       }),
     });
     const flock = await flockRes.json();
     flockId = flock.id;
+    await api(`/api/v1/broiler-flocks/${flockId}/collect`, token, { method: 'POST', body: '{}' });
     expect(flock.currentCount).toBe(100);
   });
 

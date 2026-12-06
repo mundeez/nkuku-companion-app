@@ -71,11 +71,14 @@ describe('Audit Log Cross-Tenant Isolation', () => {
         targetWeight: 2.5,
         targetAge: 42,
         feedTransitionDay: 11,
-        chicksCollected: true,
         collectionDate: '2026-07-05',
       }),
     });
     secondOrgFlockId = flockRes.data.id;
+    await api(`/api/v1/broiler-flocks/${secondOrgFlockId}/collect`, secondOrgToken, {
+      method: 'POST',
+      body: '{}',
+    });
 
     // Create a financial record in the second org (this writes an audit log entry)
     await api('/api/v1/financial-records', secondOrgToken, {

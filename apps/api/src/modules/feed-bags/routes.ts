@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { authenticate, requireRole } from '../auth/routes.js';
 import { getOrganizationId } from '../../core/tenancy/scope.js';
 import { AuditService } from '../../core/finance/audit.service.js';
-import { assertFlockNotCompleted } from '../broiler-flocks/check-flock-locked.js';
+import { assertFlockWritable } from '../broiler-flocks/check-flock-locked.js';
 
 // Individual feed bags: sealed → open → finished.
 // Open/finished can be stepped back one level for mistake recovery.
@@ -80,7 +80,7 @@ export async function buildFeedBagModule(app: FastifyInstance) {
     if (!bag) return;
     const _authUser = (request as any).authUser;
 
-    if (assertFlockNotCompleted(reply, bag.flock.status, _authUser?.role)) return;
+    if (await assertFlockWritable(prisma, request, reply, bag.flockId)) return;
 
     const body = StatusBodySchema.parse(request.body ?? {});
     const at = body.date ? new Date(body.date) : new Date();
@@ -210,7 +210,7 @@ export async function buildFeedBagModule(app: FastifyInstance) {
     if (!bag) return;
     const _authUser = (request as any).authUser;
 
-    if (assertFlockNotCompleted(reply, bag.flock.status, _authUser?.role)) return;
+    if (await assertFlockWritable(prisma, request, reply, bag.flockId)) return;
 
     const bagKg = Number(bag.bagSizeKg);
     if (body.kgFed !== undefined && body.kgFed > bagKg) {

@@ -115,6 +115,14 @@ describe('Platform support / comms / health (P3)', () => {
 
     const tenantB = await registerTenant('other');
     orgBToken = tenantB.accessToken;
+
+    // Free-cycle setup gate: support tickets are a default-DENY mutation
+    // surface pre-activation — mark both orgs activated so ticket flows
+    // exercise the real paths.
+    await prisma.organization.updateMany({
+      where: { id: { in: [orgId, tenantB.organization.id] } },
+      data: { firstFlockActivatedAt: new Date() },
+    });
   });
 
   afterAll(async () => {

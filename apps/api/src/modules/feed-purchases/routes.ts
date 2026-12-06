@@ -6,7 +6,7 @@ import { getOrganizationId } from '../../core/tenancy/scope.js';
 import { AuditService } from '../../core/finance/audit.service.js';
 import { JournalEngine } from '../../core/double-entry/journal.engine.js';
 import { AutoPostService } from '../../core/double-entry/auto-post.service.js';
-import { checkFlockNotLocked, assertFlockNotCompleted } from '../broiler-flocks/check-flock-locked.js';
+import { checkFlockWritable, assertFlockWritable } from '../broiler-flocks/check-flock-locked.js';
 
 const FeedPurchaseCreateSchema = z.object({
   flockId: z.string().uuid(),
@@ -47,7 +47,7 @@ export async function buildFeedPurchaseModule(app: FastifyInstance) {
   const audit = new AuditService(prisma);
   const journalEngine = new JournalEngine(prisma);
   const autoPost = new AutoPostService(journalEngine, prisma);
-  const flockLock = checkFlockNotLocked(prisma);
+  const flockLock = checkFlockWritable(prisma);
 
   // GET /api/v1/feed-purchases?flockId=...
   app.get('/', { preHandler: [authenticate] }, async (request) => {
@@ -171,7 +171,7 @@ export async function buildFeedPurchaseModule(app: FastifyInstance) {
     });
     if (!existing) return reply.status(404).send({ error: 'NOT_FOUND' });
 
-    if (assertFlockNotCompleted(reply, existing.flock.status, (request as any).authUser?.role)) return;
+    if (await assertFlockWritable(prisma, request, reply, existing.flockId)) return;
 
     // Validate that feedStageId and supplierId belong to the caller's organization
     // to prevent cross-tenant information leakage.
@@ -331,7 +331,7 @@ export async function buildFeedPurchaseModule(app: FastifyInstance) {
     });
     if (!existing) return reply.status(404).send({ error: 'NOT_FOUND' });
 
-    if (assertFlockNotCompleted(reply, existing.flock.status, (request as any).authUser?.role)) return;
+    if (await assertFlockWritable(prisma, request, reply, existing.flockId)) return;
 
     // Consumed bags are the feed-consumption audit trail — refuse to delete
     // a purchase once any of its bags have left the sealed state.

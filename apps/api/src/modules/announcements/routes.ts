@@ -14,7 +14,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { authenticate } from '../auth/routes.js';
 import { getOrganizationId } from '../../core/tenancy/scope.js';
-import { getEffectivePlanCode } from '../../core/billing/billing.service.js';
+import { effectiveTierCode } from '../../core/billing/feature-gate.js';
 
 function publicAnnouncement(row: any) {
   return {
@@ -38,7 +38,8 @@ export async function buildAnnouncementsModule(app: FastifyInstance) {
     const organizationId = getOrganizationId(request);
     const userId = (request as any).authUser.userId;
     const now = new Date();
-    const planCode = await getEffectivePlanCode(prisma, organizationId);
+    // Pass-aware: an active tier pass sees announcements targeted at its tier.
+    const planCode = await effectiveTierCode(prisma, organizationId);
 
     const rows = await prisma.announcement.findMany({
       where: {

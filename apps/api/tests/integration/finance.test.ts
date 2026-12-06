@@ -47,6 +47,11 @@ describe('Financial Engine API', () => {
       });
       const flock = await createRes.json();
       flockId = flock.id;
+      await fetch(`${API_URL}/api/v1/broiler-flocks/${flockId}/collect`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: '{}',
+      });
     }
 
     // Seed some financial records

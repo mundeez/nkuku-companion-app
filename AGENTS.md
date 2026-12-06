@@ -441,3 +441,16 @@ This creates balancing entries to settle outstanding AP/Accrued to Owner's Capit
 - Total: 163 tests — all passing
 - TypeScript: 0 errors (tsc --noEmit passes clean)
 - New tests: storage.service (5), text-extraction.service (6), clamav.service (5), documents-financial-transactions (18)
+
+## Free-Cycle Monetization (v1.61.0–v1.63.0)
+
+Design: `docs/designs/free-cycle-monetization.md`. Plan: `docs/MONETIZATION_PLAN.md` amendment.
+
+- **Plan codes:** `trial` | `basic` | `grower` | `business` | `enterprise` | `free_cycle` (non-self-serve, 1 collected flock / 1 user). `free` is a retired alias → `basic`.
+- **Lifecycle:** signup → untimed `setup/pending` (zero collected flocks; `firstFlockActivatedAt IS NULL`) → `POST /broiler-flocks/:id/collect` anchors `firstFlockActivatedAt` + `trialEndsAt` (+14d, `max(existing, now+14d)`) → trial expiry → `free_cycle` (one picked flock, house ads, 10wk bound + 4wk minimal-write tail) → pay or suspend. Never-activated orgs at trial expiry → existing pay-or-lock.
+- **Pending flocks** (`chicksCollected=false`): pre-activation allowlist only — chick additions, feed add/purchase records (20-purchase org cap), status→`active`/`cancelled`. Post-activation pending = read-only. `chicksCollected` is read-only in POST/PATCH — only `/collect` + `/uncollect` (24h-or-no-child-records window, free orgs only) flip it.
+- **Write gate:** `modules/broiler-flocks/check-flock-locked.ts` (`checkFlockWritable` preHandler, `assertFlockWritable`/`evaluateFlockWrite` inline) — decision order: impersonation bypass → suspended-org welfare-only → pending allowlist → free_cycle pick (`Organization.freeCycleFlockId`, re-pick via `POST /organizations/free-cycle-pick` until first non-minimal child record on current pick) → minimal-write (mortality/feed/water records only) → legacy completed-flock 403.
+- **Entitlements:** `core/entitlements/entitlement.service.ts` — 7-day tier passes (`POST /billing/pass/purchase`, `BillingCycle='pass_7d'`, tier in `Invoice.metadata`, price `ceil(monthly÷4.33×1.25)`). Pass grants `Entitlement`, never touches the subscription. `effectiveTierCode`/`effectiveTierLimits`/`effectivePlanFeatures` in `feature-gate.ts` are pass-aware — ALWAYS use them (not `getEffectivePlanCode`) for gating.
+- **Ads:** `core/ads/policy.ts` `resolveAdPolicy` reads RAW sub/org fields — matrix in `docs/ADVERTISING_PLAN.md` amendment. `remove_ads_addon` retired (`ADDON_RETIRED`), honored until period end.
+- **Org lock:** `authenticate()` mutation gate — `ORG_ARCHIVED` 402 (archivedAt set by daily cron at ~180d `lastActiveAt` inactivity for never-activated orgs; first login clears), suspended-sub welfare prefixes (`/mortality-events`, `/feed-records`, `/water-records`), setup-tier default-deny `SETUP_INCOMPLETE` 402 pre-activation.
+- **Feature flag:** `ACTIVATION_TRIAL_ENABLED` gates the untimed-trial shape — seeded OFF until rollout (Phase 5).

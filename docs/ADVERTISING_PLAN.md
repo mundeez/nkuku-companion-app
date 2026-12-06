@@ -215,3 +215,28 @@ model AdEvent {
 - Mobile placements for `document_search` and `flock_detail` pages (only `dashboard` and `projections` wired on mobile so far) — same `AdService`/`AdSlot` can be dropped into those screens directly when prioritized.
 - Metered CPM/CPC invoicing/reconciliation loop for advertisers (spend tracking and auto-pause at budget cap are implemented; a periodic "invoice the advertiser for last period's spend" job is not — flat-fee campaigns need no such job, so this only affects cpm/cpc campaigns).
 - Country-based ad-serving is tested at the "0 or 1 target country" level; multi-country campaigns work via the array field but haven't been exercised beyond the single-country test case.
+
+---
+
+## Amendment — Ad Policy Matrix (2026-12, v1.63.0)
+
+Per `docs/designs/free-cycle-monetization.md` (OQ-8). `shouldShowAds` is now a thin wrapper over `resolveAdPolicy()` (`apps/api/src/core/ads/policy.ts`), which reads RAW `Subscription.status`/`planCode`/`priceOverride`, `Organization` fields, and active `Entitlement` rows — never `getEffectivePlanCode` (its suspended→basic aliasing would have stripped ads from suspended free_cycle orgs).
+
+**Audience matrix:**
+
+| Org state | banner/native ads |
+|---|---|
+| `free_cycle` (activated, in-cycle) | ON — house ads |
+| Grandfathered `priceOverride=0` | ON — house ads |
+| Locked/suspended (raw status) | ON — reactivation inventory |
+| Setup/pending (no collected flock) | OFF |
+| Trial / paying tiers / past_due | OFF |
+| Active tier-pass `Entitlement` | OFF |
+| Active legacy `remove_ads_addon` | OFF (until `currentPeriodEnd`) |
+| `isDemo` / `archivedAt` set | OFF |
+
+`serveAd`/`recordAdEvent` are placement-aware (`policy.banner`/`policy.native`).
+
+**`remove_ads_addon` deprecation:** purchase → `ADDON_RETIRED` (replaced-by-pass messaging); existing active add-on subscriptions honored until period end, then the cron lapses them instead of invoicing. The 7-day tier pass is the successor monetization surface.
+
+**Stale reference corrected:** `core/ads/plans-addon.ts` does not exist — add-on pricing metadata lives in `core/billing/addons.ts` + `plans.ts`.

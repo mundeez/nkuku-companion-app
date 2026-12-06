@@ -4,12 +4,15 @@ import { Decimal } from 'decimal.js';
 import { authenticate, requireRole } from '../auth/routes.js';
 import { getLightingTemperatureScheduleForFlock } from '../../core/lighting-temperature-schedule.service.js';
 import { getOrganizationId } from '../../core/tenancy/scope.js';
-import { checkFlockLimit } from '../../core/billing/feature-gate.js';
+import { checkFlockLimit, effectiveTierCode, effectiveTierLimits } from '../../core/billing/feature-gate.js';
 import { calculateItemsRequired } from '../../core/calculation-engine/index.js';
 import { AuditService } from '../../core/finance/audit.service.js';
 import { JournalEngine } from '../../core/double-entry/journal.engine.js';
 import { AutoPostService } from '../../core/double-entry/auto-post.service.js';
-import { checkFlockNotLocked, assertFlockNotCompleted } from './check-flock-locked.js';
+import { checkFlockWritable, assertFlockWritable, getWriteContext, PENDING_FLOCK_MESSAGE } from './check-flock-locked.js';
+import { orgHasPaidAccess } from '../../core/billing/feature-gate.js';
+import { getTrialDays } from '../../core/billing/billing.service.js';
+import { isEnabled } from '../../core/feature-flags/flag.service.js';
 import { ListQuerySchema, searchWhere, dateRange, orderBy } from '../../core/list-query.js';
 import { resolveVaccinationSchedule } from '../../core/vaccination-schedule.resolver.js';
 import { computeDailyWater, computeVaccineMixVolume, isWaterRoute } from '../../core/water-requirement.service.js';
@@ -31,7 +34,9 @@ const FlockCreateSchema = z.object({
   finisherDay: z.number().int().min(20).max(42).optional(),
   chickPriceZmw: z.number().nonnegative().optional(),
   housingType: z.enum(['whole_house', 'spot_brooding']).optional(),
-  chicksCollected: z.boolean().optional(),
+  // chicksCollected is intentionally NOT settable here — collection is a
+  // dedicated transition (POST /:id/collect) that anchors the trial and
+  // organization activation state. Handlers reject the key explicitly.
   collectionDate: dateOrIso.nullable().optional(),
   expectedCollectionStart: dateOrIso.nullable().optional(),
   expectedCollectionEnd: dateOrIso.nullable().optional(),
@@ -50,7 +55,6 @@ const FlockUpdateSchema = z.object({
   finisherDay: z.number().int().min(20).max(42).optional(),
   chickPriceZmw: z.number().nonnegative().optional().nullable(),
   housingType: z.enum(['whole_house', 'spot_brooding']).optional(),
-  chicksCollected: z.boolean().optional(),
   collectionDate: dateOrIso.nullable().optional(),
   expectedCollectionStart: dateOrIso.nullable().optional(),
   expectedCollectionEnd: dateOrIso.nullable().optional(),
@@ -77,7 +81,7 @@ export async function buildBroilerFlockModule(app: FastifyInstance) {
   const audit = new AuditService(prisma);
   const journalEngine = new JournalEngine(prisma);
   const autoPost = new AutoPostService(journalEngine, prisma);
-  const flockLock = checkFlockNotLocked(prisma);
+  const flockLock = checkFlockWritable(prisma);
 
   app.get('/', { preHandler: [authenticate] }, async (request, reply) => {
     const _authUser = (request as any).authUser;
@@ -452,14 +456,22 @@ export async function buildBroilerFlockModule(app: FastifyInstance) {
     };
   });
 
-  app.post('/', { preHandler: [authenticate, requireRole('owner', 'manager'), checkFlockLimit] }, async (request) => {
+  app.post('/', { preHandler: [authenticate, requireRole('owner', 'manager'), checkFlockLimit] }, async (request, reply) => {
+    // chicksCollected is a dedicated transition (POST /:id/collect) —
+    // accepting it here would bypass trial anchoring and activation state.
+    if ((request.body as any)?.chicksCollected !== undefined) {
+      return reply.status(400).send({
+        error: 'CHICKS_COLLECTED_READ_ONLY',
+        message: 'chicksCollected can only be set via POST /broiler-flocks/:id/collect.',
+      });
+    }
     const data = FlockCreateSchema.parse(request.body);
     const _authUser = (request as any).authUser;
     const organizationId = getOrganizationId(request);
     const orderDate = new Date(data.orderDate);
     const collectionDate = data.collectionDate ? new Date(data.collectionDate) : null;
-    // startDate is derived from collectionDate; null until chicks are collected
-    const startDate = (data.chicksCollected && collectionDate) ? collectionDate : null;
+    // startDate is derived from collectionDate at collect time; null until then
+    const startDate = null;
 
     if (data.vaccinationScheduleId) {
       const schedule = await prisma.vaccinationSchedule.findUnique({ where: { id: data.vaccinationScheduleId } });
@@ -481,7 +493,7 @@ export async function buildBroilerFlockModule(app: FastifyInstance) {
         finisherDay: data.finisherDay ?? 29,
         chickPriceZmw: data.chickPriceZmw,
         housingType: data.housingType ?? 'whole_house',
-        chicksCollected: data.chicksCollected ?? false,
+        chicksCollected: false,
         collectionDate,
         expectedCollectionStart: data.expectedCollectionStart ? new Date(data.expectedCollectionStart) : null,
         expectedCollectionEnd: data.expectedCollectionEnd ? new Date(data.expectedCollectionEnd) : null,
@@ -527,6 +539,13 @@ export async function buildBroilerFlockModule(app: FastifyInstance) {
 
   app.patch('/:id', { preHandler: [authenticate, requireRole('owner', 'manager')] }, async (request, reply) => {
     const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    // chicksCollected is a dedicated transition (POST /:id/collect).
+    if ((request.body as any)?.chicksCollected !== undefined) {
+      return reply.status(400).send({
+        error: 'CHICKS_COLLECTED_READ_ONLY',
+        message: 'chicksCollected can only be set via POST /broiler-flocks/:id/collect.',
+      });
+    }
     const raw = FlockUpdateSchema.parse(request.body);
     const _authUser = (request as any).authUser;
     const organizationId = getOrganizationId(request);
@@ -552,6 +571,43 @@ export async function buildBroilerFlockModule(app: FastifyInstance) {
       if (!schedule) return reply.status(400).send({ error: 'VACCINATION_SCHEDULE_NOT_FOUND' });
     }
 
+    // ── Free-cycle / pending flock gates (flock-level mutations) ──
+    // Impersonation tokens bypass — staff must be able to repair tenants.
+    const wctx = _authUser?.impersonation ? null : await getWriteContext(prisma, request);
+    if (wctx && !existing.chicksCollected) {
+      if (wctx.preActivation) {
+        // Pending permission set: status may only move to active/cancelled
+        // — never sold/completed before collection.
+        if (raw.status === 'sold' || raw.status === 'completed') {
+          return reply.status(402).send({
+            error: 'PENDING_FLOCK',
+            message: 'A pending flock cannot be marked sold or completed. Collect the chicks first.',
+          });
+        }
+      } else {
+        // Post-activation pending flocks are read-only — the only allowed
+        // mutation is status → 'cancelled' for cleanup.
+        const providedKeys = Object.keys(raw).filter((k) => (raw as any)[k] !== undefined);
+        const onlyCancel = raw.status === 'cancelled' && providedKeys.every((k) => k === 'status');
+        if (!onlyCancel) {
+          return reply.status(402).send({ error: 'PENDING_FLOCK', message: PENDING_FLOCK_MESSAGE });
+        }
+      }
+    } else if (wctx?.freeCycleActive) {
+      // Free Cycle: only the picked flock is writable. In derived
+      // minimal-write mode (outer bound passed) flock-level mutations
+      // are closed entirely — welfare records only.
+      const isPick = existing.id === wctx.pickedFlockId;
+      if (wctx.minimalWrite || !isPick) {
+        return reply.status(402).send({
+          error: wctx.minimalWrite ? 'MINIMAL_WRITE' : 'FLOCK_NOT_PICKED',
+          message: wctx.minimalWrite
+            ? 'Your Free Cycle write window has ended. Only mortality, feed, and water records can be updated — upgrade to restore full access.'
+            : 'This flock is not selected for your Free Cycle. Select it under Free Cycle or upgrade to unlock all flocks.',
+        });
+      }
+    }
+
     // Completion lock: non-owners cannot modify a completed flock
     const authUser = (request as any).authUser;
     if (existing.status === 'completed' && authUser?.role !== 'owner') {
@@ -567,20 +623,6 @@ export async function buildBroilerFlockModule(app: FastifyInstance) {
         error: 'STATUS_CHANGE_OWNER_ONLY',
         message: 'Flock status changes are restricted to the owner. Use the Complete Flock action.',
       });
-    }
-
-    // When chicksCollected transitions to true, auto-set startDate = collectionDate
-    if (raw.chicksCollected === true && !existing.chicksCollected) {
-      const collDate = raw.collectionDate ? new Date(raw.collectionDate) : (existing.collectionDate ? new Date(existing.collectionDate) : new Date());
-      updateData.startDate = collDate;
-      updateData.collectionDate = collDate;
-      // Clear the estimate fields since chicks are now collected
-      updateData.expectedCollectionStart = null;
-      updateData.expectedCollectionEnd = null;
-    }
-    // When chicksCollected transitions to false, clear startDate
-    if (raw.chicksCollected === false && existing.chicksCollected) {
-      updateData.startDate = null;
     }
 
     if (raw.status === 'sold' && existing.status !== 'sold') {
@@ -734,7 +776,7 @@ export async function buildBroilerFlockModule(app: FastifyInstance) {
       include: { flock: { select: { status: true, currentCount: true, initialCount: true } } },
     });
     if (!addition) return reply.status(404).send({ error: 'NOT_FOUND' });
-    if (assertFlockNotCompleted(reply, addition.flock.status, _authUser?.role)) return;
+    if (await assertFlockWritable(prisma, request, reply, addition.flockId)) return;
 
     try {
       await prisma.$transaction(async (tx: any) => {
@@ -785,10 +827,270 @@ export async function buildBroilerFlockModule(app: FastifyInstance) {
     return { deleted: true };
   });
 
+  // POST /api/v1/broiler-flocks/:id/collect — the activation transition.
+  // The ONLY way chicksCollected flips to true: stamps collectionDate /
+  // startDate, anchors the org's firstFlockActivatedAt, and extends the
+  // trial window (trialEndsAt = max(existing, now + trialDays)) on the
+  // org's trialing subscription. Idempotent — re-collecting returns the
+  // flock unchanged.
+  app.post('/:id/collect', { preHandler: [authenticate, requireRole('owner', 'manager')] }, async (request, reply) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    const body = z.object({ collectionDate: dateOrIso.optional() }).parse(request.body ?? {});
+    const organizationId = getOrganizationId(request);
+
+    const flock = await prisma.broilerFlock.findFirst({ where: { id, organizationId } });
+    if (!flock) return reply.status(404).send({ error: 'NOT_FOUND' });
+    if (flock.status !== 'active') {
+      return reply.status(400).send({ error: 'FLOCK_NOT_ACTIVE', message: 'Only an active flock can be collected.' });
+    }
+    if (flock.chicksCollected) return flock;
+
+    // Free Cycle: plan limits apply to COLLECTED flocks only (pending
+    // flocks are capped at 3/org by checkFlockLimit on create). Collect
+    // is the transition that consumes the collected-flock slot.
+    const tierCode = await effectiveTierCode(prisma, organizationId);
+    if (tierCode === 'free_cycle') {
+      const limits = await effectiveTierLimits(prisma, organizationId);
+      const maxFlocks = limits.maxActiveFlocks;
+      if (typeof maxFlocks === 'number' && maxFlocks > 0) {
+        const collected = await prisma.broilerFlock.count({
+          where: { organizationId, status: 'active', chicksCollected: true },
+        });
+        if (collected >= maxFlocks) {
+          return reply.status(402).send({
+            error: 'PLAN_LIMIT_REACHED',
+            message: 'Free Cycle allows one collected flock at a time. Un-collect or complete the current flock first.',
+            limit: 'maxActiveFlocks',
+            current: collected,
+            max: maxFlocks,
+            currentPlan: tierCode,
+          });
+        }
+      }
+    }
+
+    const collectionDate = body.collectionDate
+      ? new Date(body.collectionDate)
+      : flock.collectionDate
+        ? new Date(flock.collectionDate)
+        : new Date();
+
+    const org = await prisma.organization.findUnique({
+      where: { id: organizationId },
+      select: { firstFlockActivatedAt: true, freeCycleFlockId: true },
+    });
+    const firstActivation = org?.firstFlockActivatedAt == null;
+
+    const updated = await prisma.$transaction(async (tx: any) => {
+      const f = await tx.broilerFlock.update({
+        where: { id },
+        data: {
+          chicksCollected: true,
+          collectionDate,
+          startDate: collectionDate,
+          expectedCollectionStart: null,
+          expectedCollectionEnd: null,
+        },
+      });
+
+      if (firstActivation) {
+        await tx.organization.update({
+          where: { id: organizationId },
+          data: { firstFlockActivatedAt: collectionDate },
+        });
+        // Anchor the trial: untimed rows (ACTIVATION_TRIAL_ENABLED) get
+        // trialEndsAt = now + trialDays; timed rows extend only when the
+        // activation-anchored end is later — never shortens a running trial.
+        const trialSub = await tx.subscription.findFirst({
+          where: { organizationId, planCode: 'trial', status: 'trialing' },
+          orderBy: { createdAt: 'desc' },
+        });
+        if (trialSub) {
+          const trialDays = await getTrialDays(prisma);
+          const anchoredEnd = new Date(Date.now() + trialDays * 86_400_000);
+          const trialEndsAt =
+            trialSub.trialEndsAt && trialSub.trialEndsAt > anchoredEnd ? trialSub.trialEndsAt : anchoredEnd;
+          await tx.subscription.update({
+            where: { id: trialSub.id },
+            data: {
+              trialEndsAt,
+              currentPeriodStart: trialSub.currentPeriodStart ?? new Date(),
+              currentPeriodEnd: trialSub.currentPeriodEnd ?? trialEndsAt,
+            },
+          });
+          if (trialSub.trialEndsAt == null) {
+            await tx.orgLifecycleEvent.create({
+              data: {
+                organizationId,
+                event: 'trial_started',
+                metadata: { flockId: id, activationAnchored: true },
+              },
+            });
+          }
+        }
+        await tx.orgLifecycleEvent.create({
+          data: {
+            organizationId,
+            event: 'first_flock_activated',
+            metadata: { flockId: id, collectionDate: collectionDate.toISOString() },
+          },
+        });
+      }
+
+      // A free_cycle org with no pick yet adopts this flock as the pick.
+      if (org?.freeCycleFlockId == null) {
+        await tx.organization.update({
+          where: { id: organizationId },
+          data: { freeCycleFlockId: id },
+        });
+      }
+      return f;
+    });
+
+    return updated;
+  });
+
+  // POST /api/v1/broiler-flocks/:id/uncollect — revert a collection.
+  // Free orgs (no paid plan subscription, no active entitlement) may
+  // un-collect only within 24h of collectionDate OR while the flock has
+  // no child records; paid/entitled orgs un-collect unrestricted. When
+  // this flock was the org's sole activation anchor, firstFlockActivatedAt
+  // and the activation-anchored trial window roll back with it.
+  app.post('/:id/uncollect', { preHandler: [authenticate, requireRole('owner', 'manager')] }, async (request, reply) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    const organizationId = getOrganizationId(request);
+
+    const flock = await prisma.broilerFlock.findFirst({ where: { id, organizationId } });
+    if (!flock) return reply.status(404).send({ error: 'NOT_FOUND' });
+    if (!flock.chicksCollected) {
+      return reply.status(409).send({ error: 'NOT_COLLECTED', message: 'This flock is not collected.' });
+    }
+
+    const paidAccess = await orgHasPaidAccess(prisma, organizationId);
+    if (!paidAccess) {
+      const collectedAt = flock.collectionDate ? new Date(flock.collectionDate).getTime() : null;
+      const within24h = collectedAt != null && Date.now() - collectedAt < 24 * 3_600_000;
+      if (!within24h) {
+        const childChecks = await Promise.all([
+          prisma.flockChickAddition.findFirst({ where: { flockId: id }, select: { id: true } }),
+          prisma.growthRecord.findFirst({ where: { flockId: id }, select: { id: true } }),
+          prisma.feedRecord.findFirst({ where: { flockId: id }, select: { id: true } }),
+          prisma.feedPurchase.findFirst({ where: { flockId: id }, select: { id: true } }),
+          prisma.feedBag.findFirst({ where: { flockId: id }, select: { id: true } }),
+          prisma.waterRecord.findFirst({ where: { flockId: id }, select: { id: true } }),
+          prisma.mortalityEvent.findFirst({ where: { flockId: id }, select: { id: true } }),
+          prisma.vaccinationEvent.findFirst({ where: { flockId: id }, select: { id: true } }),
+          // System-generated financial rows (chick purchase at flock
+          // create, sale auto-entries) aren't user activity — only manual
+          // entries count toward the window.
+          prisma.financialRecord.findFirst({ where: { flockId: id, isSystemGenerated: false }, select: { id: true } }),
+          prisma.medicationRecord.findFirst({ where: { flockId: id }, select: { id: true } }),
+          prisma.environmentalRecord.findFirst({ where: { flockId: id }, select: { id: true } }),
+          prisma.flockTask.findFirst({ where: { flockId: id }, select: { id: true } }),
+          prisma.saleRecord.findFirst({ where: { flockId: id }, select: { id: true } }),
+          prisma.alert.findFirst({ where: { flockId: id }, select: { id: true } }),
+        ]);
+        if (childChecks.some(Boolean)) {
+          return reply.status(402).send({
+            error: 'UNCOLLECT_WINDOW_CLOSED',
+            message: 'Un-collect is only allowed within 24 hours of collection or before any flock records exist.',
+          });
+        }
+      }
+    }
+
+    const org = await prisma.organization.findUnique({
+      where: { id: organizationId },
+      select: { firstFlockActivatedAt: true, freeCycleFlockId: true },
+    });
+    const otherCollected = await prisma.broilerFlock.count({
+      where: { organizationId, chicksCollected: true, id: { not: id } },
+    });
+    // Roll back the activation anchor only when this flock was the sole
+    // collected flock — the org's activation stands while any other
+    // collected flock remains.
+    const rollbackAnchor = org?.firstFlockActivatedAt != null && otherCollected === 0;
+    const activationAnchored = rollbackAnchor
+      ? await isEnabled(prisma, 'ACTIVATION_TRIAL_ENABLED', { orgId: organizationId })
+      : false;
+
+    await prisma.$transaction(async (tx: any) => {
+      await tx.broilerFlock.update({
+        where: { id },
+        data: {
+          chicksCollected: false,
+          collectionDate: null,
+          startDate: null,
+          expectedCollectionStart: null,
+          expectedCollectionEnd: null,
+        },
+      });
+      if (rollbackAnchor) {
+        await tx.organization.update({
+          where: { id: organizationId },
+          data: {
+            firstFlockActivatedAt: null,
+            ...(org?.freeCycleFlockId === id ? { freeCycleFlockId: null } : {}),
+          },
+        });
+        if (activationAnchored) {
+          // Untimed trial rows return to their pre-activation shape.
+          // Signup-anchored trials (flag off) keep their running
+          // trialEndsAt — the pre-activation value isn't recoverable.
+          const trialSub = await tx.subscription.findFirst({
+            where: { organizationId, planCode: 'trial', status: 'trialing' },
+            orderBy: { createdAt: 'desc' },
+          });
+          if (trialSub) {
+            await tx.subscription.update({
+              where: { id: trialSub.id },
+              data: { trialEndsAt: null, currentPeriodStart: null, currentPeriodEnd: null },
+            });
+          }
+        }
+      }
+      await tx.orgLifecycleEvent.create({
+        data: {
+          organizationId,
+          event: 'flock_uncollected',
+          metadata: { flockId: id, anchorRolledBack: rollbackAnchor },
+        },
+      });
+    });
+
+    return { uncollected: true };
+  });
+
   app.delete('/:id', { preHandler: [authenticate, requireRole('owner')] }, async (request, reply) => {
     const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
     const _authUser = (request as any).authUser;
     const organizationId = getOrganizationId(request);
+
+    const existing = await prisma.broilerFlock.findFirst({
+      where: { id, organizationId },
+      select: { id: true, chicksCollected: true },
+    });
+    if (!existing) return reply.status(404).send({ error: 'NOT_FOUND' });
+
+    // Flock-level free-cycle gates (impersonation exempt — staff repair).
+    if (!_authUser?.impersonation) {
+      const wctx = await getWriteContext(prisma, request);
+      if (!existing.chicksCollected) {
+        // Post-activation pending flocks are read-only — delete blocked;
+        // pre-activation pending flocks are flock CRUD (allowed).
+        if (!wctx.preActivation) {
+          return reply.status(402).send({ error: 'PENDING_FLOCK', message: PENDING_FLOCK_MESSAGE });
+        }
+      } else if (wctx.freeCycleActive && (wctx.minimalWrite || existing.id !== wctx.pickedFlockId)) {
+        return reply.status(402).send({
+          error: wctx.minimalWrite ? 'MINIMAL_WRITE' : 'FLOCK_NOT_PICKED',
+          message: wctx.minimalWrite
+            ? 'Your Free Cycle write window has ended. Only mortality, feed, and water records can be updated — upgrade to restore full access.'
+            : 'This flock is not selected for your Free Cycle. Select it under Free Cycle or upgrade to unlock all flocks.',
+        });
+      }
+    }
+
     const result = await prisma.broilerFlock.deleteMany({
       where: { id, organizationId },
     });
@@ -808,6 +1110,24 @@ export async function buildBroilerFlockModule(app: FastifyInstance) {
     if (!existing) return reply.status(404).send({ error: 'NOT_FOUND' });
     if (existing.status === 'completed') {
       return reply.status(409).send({ error: 'ALREADY_COMPLETED', message: 'This flock is already completed.' });
+    }
+
+    // Free-cycle flock gates: a pending flock can't complete, and in
+    // free_cycle only the picked flock can (completing it terminates the
+    // cycle via the daily cron sweep).
+    if (!authUser.impersonation) {
+      const wctx = await getWriteContext(prisma, request);
+      if (!existing.chicksCollected) {
+        return reply.status(402).send({ error: 'PENDING_FLOCK', message: PENDING_FLOCK_MESSAGE });
+      }
+      if (wctx.freeCycleActive && (wctx.minimalWrite || existing.id !== wctx.pickedFlockId)) {
+        return reply.status(402).send({
+          error: wctx.minimalWrite ? 'MINIMAL_WRITE' : 'FLOCK_NOT_PICKED',
+          message: wctx.minimalWrite
+            ? 'Your Free Cycle write window has ended. Only mortality, feed, and water records can be updated — upgrade to restore full access.'
+            : 'This flock is not selected for your Free Cycle. Select it under Free Cycle or upgrade to unlock all flocks.',
+        });
+      }
     }
 
     // Check for outstanding payments to include in the response as a warning

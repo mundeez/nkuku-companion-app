@@ -22,6 +22,8 @@ import { tryDecodeStaffToken } from '../../core/staff-auth/staff-auth.service.js
 import { getMaintenanceMode } from '../../core/platform-flags/flags.service.js';
 import { createSignupTrialSubscription } from '../../core/billing/billing.service.js';
 import { PLAN_CODES } from '../../core/billing/plans.js';
+import { isSetupTierExemptPath, orgHasPaidAccess } from '../../core/billing/feature-gate.js';
+import { touchOrgActivityOnLogin } from '../organizations/lifecycle.service.js';
 
 const LoginSchema = z.object({
   email: z.string().email().optional(),
@@ -467,6 +469,7 @@ export async function buildAuthModule(app: FastifyInstance) {
       const fingerprint = getDeviceFingerprint(request);
       const label = getDeviceLabel(request);
       await registerDevice(prisma, user.id, fingerprint, label);
+      await touchOrgActivityOnLogin(prisma, organizationId);
 
       const payload: TokenPayload = {
         userId: user.id,
@@ -731,6 +734,7 @@ export async function buildAuthModule(app: FastifyInstance) {
       const fingerprint = getDeviceFingerprint(request);
       const label = getDeviceLabel(request);
       await registerDevice(prisma, user.id, fingerprint, label);
+      await touchOrgActivityOnLogin(prisma, organizationId);
 
       const payload: TokenPayload = {
         userId: user.id,
@@ -800,6 +804,7 @@ export async function buildAuthModule(app: FastifyInstance) {
         // No verified phone — register the device without OTP
         await registerDevice(prisma, user.id, fingerprint, getDeviceLabel(request));
       }
+      await touchOrgActivityOnLogin(prisma, organizationId);
 
       const payload: TokenPayload = {
         userId: user.id,
@@ -1581,7 +1586,10 @@ export async function authenticate(request: any, reply: any) {
       if (payload.organizationId && !isAccountDelete) {
         const org = await prisma.organization.findUnique({
           where: { id: payload.organizationId },
-          select: { isActive: true, deletedAt: true, suspendedAt: true, suspendedMessage: true },
+          select: {
+            isActive: true, deletedAt: true, suspendedAt: true, suspendedMessage: true,
+            archivedAt: true, lastActiveAt: true, firstFlockActivatedAt: true,
+          },
         });
         if (!org || !org.isActive || org.deletedAt) {
           return reply.status(401).send({ error: 'ORGANIZATION_INACTIVE' });
@@ -1625,15 +1633,49 @@ export async function authenticate(request: any, reply: any) {
         // Impersonation tokens are exempt — staff must be able to inspect
         // and repair a locked tenant (same rule as ORG_SUSPENDED).
         const method = (request.method as string) || 'GET';
-        if (!payload.impersonation && !['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+        const isMutation = !['GET', 'HEAD', 'OPTIONS'].includes(method);
+        if (isMutation) {
           const url = (request.url as string) || '';
-          const exempt =
+          const baseExempt =
             url.startsWith('/api/v1/auth/') ||
             url.startsWith('/api/v1/billing/') ||
             url.startsWith('/api/v1/support/') ||
             url.startsWith('/api/v1/me') ||
             url.startsWith('/api/v1/announcements/');
-          if (!exempt) {
+
+          // Archive read-only lock (free-cycle monetization, OQ-5):
+          // archivedAt orgs get NO writes — stricter than the billing
+          // lock (no welfare-write channel). First successful login
+          // clears archivedAt (see touchOrgActivityOnLogin).
+          if (!payload.impersonation && org.archivedAt && !baseExempt) {
+            return reply.status(402).send({
+              error: 'ORG_ARCHIVED',
+              code: 'ORG_ARCHIVED',
+              message:
+                'This organization was archived after a long period of inactivity. ' +
+                'Your data is safe and read-only — log in again or upgrade to restore full access.',
+            });
+          }
+
+          // Billing read-only lock (P4): when the org's newest plan-tier
+          // Subscription row is 'suspended' (dunning exhausted — the cron
+          // sweeps trialing → past_due → suspended), the org goes read-only:
+          // mutations 402 SUBSCRIPTION_REQUIRED while reads and the surfaces
+          // needed to fix billing stay live. Free-cycle monetization adds
+          // EXACTLY the welfare-record prefixes (/mortality-events,
+          // /feed-records, /water-records — records only, NOT
+          // /feed-purchases or /feed-bags) so suspended orgs keep
+          // minimal-write welfare access; flock-status enforcement for
+          // those writes lives in check-flock-writable.
+          //
+          // Impersonation tokens are exempt — staff must be able to inspect
+          // and repair a locked tenant (same rule as ORG_SUSPENDED).
+          const welfareExempt =
+            url.startsWith('/api/v1/mortality-events') ||
+            url.startsWith('/api/v1/feed-records') ||
+            url.startsWith('/api/v1/water-records');
+          const exempt = baseExempt || welfareExempt;
+          if (!payload.impersonation && !exempt) {
             const planSub = await prisma.subscription.findFirst({
               where: {
                 organizationId: payload.organizationId,
@@ -1655,6 +1697,41 @@ export async function authenticate(request: any, reply: any) {
               });
             }
           }
+
+          // Setup-tier gate (free-cycle monetization): orgs with zero
+          // collected flocks get a reduced mutation surface — flock CRUD,
+          // org settings, reference data, suppliers, invites, billing —
+          // while documents/journal/ledger and every other unlisted
+          // mutation surface default-DENY. Paying customers mid-setup
+          // are exempt. Impersonation exempt (staff repair).
+          if (
+            !payload.impersonation &&
+            org.firstFlockActivatedAt == null &&
+            !isSetupTierExemptPath(url) &&
+            !(await orgHasPaidAccess(prisma, payload.organizationId))
+          ) {
+            return reply.status(402).send({
+              error: 'SETUP_INCOMPLETE',
+              code: 'SETUP_INCOMPLETE',
+              message:
+                'Finish setting up your first flock before using this feature. ' +
+                'Create a flock and mark it as collected to unlock full access.',
+            });
+          }
+        }
+
+        // lastActiveAt — drives the ~90d setup-warning / ~180d archive
+        // sweep. Touched on mutations, throttled to once per hour; login
+        // touches it separately (touchOrgActivityOnLogin).
+        if (
+          isMutation &&
+          !payload.impersonation &&
+          (!org.lastActiveAt || org.lastActiveAt.getTime() < Date.now() - 3_600_000)
+        ) {
+          const orgId = payload.organizationId;
+          void prisma.organization
+            .update({ where: { id: orgId }, data: { lastActiveAt: new Date() } })
+            .catch(() => {});
         }
       }
     }

@@ -5,6 +5,7 @@ import { getOrganizationId } from '../../core/tenancy/scope.js';
 import { ListQuerySchema, searchWhere, dateRange, orderBy } from '../../core/list-query.js';
 import { bulkRateLimit } from '../../core/security/rate-limiter.js';
 import { getLightingTemperatureScheduleForFlock } from '../../core/lighting-temperature-schedule.service.js';
+import { checkFlockWritable, assertFlockWritable, evaluateFlockWrite } from '../broiler-flocks/check-flock-locked.js';
 
 function publishNtfy(topic: string, title: string, message: string, priority: 'default' | 'urgent') {
   const baseUrl = process.env.NTFY_BASE_URL || 'http://ntfy';
@@ -36,6 +37,7 @@ const AlertCreateSchema = z.object({
 
 export async function buildAlertModule(app: FastifyInstance) {
   const prisma = (app as any).prisma;
+  const flockLock = checkFlockWritable(prisma);
 
   app.get('/', { preHandler: [authenticate] }, async (request) => {
     const _authUser = (request as any).authUser;
@@ -80,7 +82,7 @@ export async function buildAlertModule(app: FastifyInstance) {
     return alert;
   });
 
-  app.post('/', { preHandler: [authenticate, requireRole('owner', 'manager')] }, async (request) => {
+  app.post('/', { preHandler: [authenticate, requireRole('owner', 'manager'), flockLock] }, async (request) => {
     const data = AlertCreateSchema.parse(request.body);
     const _authUser = (request as any).authUser;
     const organizationId = getOrganizationId(request);
@@ -113,6 +115,8 @@ export async function buildAlertModule(app: FastifyInstance) {
     });
     if (!alert) return reply.status(404).send({ error: 'NOT_FOUND' });
 
+    if (await assertFlockWritable(prisma, request, reply, alert.flockId)) return;
+
     return prisma.alert.update({
       where: { id },
       data,
@@ -129,6 +133,8 @@ export async function buildAlertModule(app: FastifyInstance) {
       where: { id, flock: { organizationId } },
     });
     if (!alert) return reply.status(404).send({ error: 'NOT_FOUND' });
+
+    if (await assertFlockWritable(prisma, request, reply, alert.flockId)) return;
 
     await prisma.alert.delete({ where: { id } });
     return { deleted: true };
@@ -149,6 +155,15 @@ export async function buildAlertModule(app: FastifyInstance) {
     });
     const validIds = alerts.map((a: any) => a.id);
     const skipped = body.ids.length - validIds.length;
+
+    // Flock write gate — alerts carry a flockId; evaluate each unique target
+    // flock and reject the whole bulk action on the first denial.
+    for (const flockId of new Set<string>(alerts.map((a: any) => a.flockId))) {
+      const decision = await evaluateFlockWrite(prisma, request, flockId);
+      if (!decision.allow) {
+        return reply.status(decision.status).send({ error: decision.error, message: decision.message });
+      }
+    }
 
     if (body.action === 'delete') {
       // owner-only (consistent with all other bulk delete endpoints)

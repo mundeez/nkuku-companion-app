@@ -33,11 +33,15 @@ describe('Lighting & Temperature Schedules', () => {
         orderDate: '2026-07-01',
         initialCount: 500,
         housingType: 'whole_house',
-        chicksCollected: true,
         collectionDate: '2026-07-05',
       }),
     }).then((r) => r.json());
     flockId = flock.id;
+    await fetch(`${API_URL}/api/v1/broiler-flocks/${flockId}/collect`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: '{}',
+    });
   });
 
   it('lists seeded lighting and temperature schedules', async () => {

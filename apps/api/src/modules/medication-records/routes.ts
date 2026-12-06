@@ -2,7 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { authenticate, requireRole } from '../auth/routes.js';
 import { getOrganizationId } from '../../core/tenancy/scope.js';
-import { checkFlockNotLocked, assertFlockNotCompleted } from '../broiler-flocks/check-flock-locked.js';
+import { checkFlockWritable, assertFlockWritable } from '../broiler-flocks/check-flock-locked.js';
 
 const dateOrIso = z.string().datetime().or(z.string().regex(/^\d{4}-\d{2}-\d{2}$/));
 
@@ -23,7 +23,7 @@ const MedicationRecordCreateSchema = z.object({
 
 export async function buildMedicationRecordModule(app: FastifyInstance) {
   const prisma = (app as any).prisma;
-  const flockLock = checkFlockNotLocked(prisma);
+  const flockLock = checkFlockWritable(prisma);
 
   app.get('/', { preHandler: [authenticate] }, async (request) => {
     const { flockId } = z.object({ flockId: z.string().uuid() }).parse(request.query);
@@ -100,7 +100,7 @@ export async function buildMedicationRecordModule(app: FastifyInstance) {
       return reply.status(404).send({ error: 'NOT_FOUND' });
     }
 
-    if (assertFlockNotCompleted(reply, record.flock.status, (request as any).authUser?.role)) return;
+    if (await assertFlockWritable(prisma, request, reply, record.flockId)) return;
 
     const startDate = data.startDate ? new Date(data.startDate) : record.startDate;
     const withdrawalDate = data.withdrawalDays !== undefined
@@ -170,7 +170,7 @@ export async function buildMedicationRecordModule(app: FastifyInstance) {
       return reply.status(404).send({ error: 'NOT_FOUND' });
     }
 
-    if (assertFlockNotCompleted(reply, record.flock.status, (request as any).authUser?.role)) return;
+    if (await assertFlockWritable(prisma, request, reply, record.flockId)) return;
 
     const finRecord = await prisma.financialRecord.findFirst({ where: { sourceRecordId: id } });
     if (finRecord) await prisma.financialRecord.delete({ where: { id: finRecord.id } });

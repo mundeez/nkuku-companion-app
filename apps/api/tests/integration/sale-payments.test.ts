@@ -83,6 +83,7 @@ describe('Sale Payments + AR posting', () => {
       }),
     }, token);
     flockId = flock.data.id;
+    await api(`/api/v1/broiler-flocks/${flockId}/collect`, { method: 'POST', body: '{}' }, token);
   });
 
   afterAll(async () => {

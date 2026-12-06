@@ -3,7 +3,7 @@ import { z } from 'zod';
 import crypto from 'crypto';
 import { authenticate, requireRole, verifyRestoreToken, denyImpersonation } from '../auth/routes.js';
 import { getOrganizationId } from '../../core/tenancy/scope.js';
-import { checkUserLimit, shouldShowAds } from '../../core/billing/feature-gate.js';
+import { checkUserLimit, effectiveTierCode, getOrgLifecycleInfo, shouldShowAds } from '../../core/billing/feature-gate.js';
 import { getEffectivePlanCode, getOrCreateSubscription } from '../../core/billing/billing.service.js';
 import { getPlanByCode } from '../../core/billing/plan-store.js';
 import { sendInviteEmail } from '../../core/security/email.service.js';
@@ -55,14 +55,11 @@ export async function buildOrganizationModule(app: FastifyInstance) {
   // subscription row is 'suspended' (dunning exhausted, read-only mode).
   app.get('/me/access', { preHandler: [authenticate] }, async (request) => {
     const organizationId = getOrganizationId(request);
-    const [org, sub, planCode, ads] = await Promise.all([
-      prisma.organization.findUnique({
-        where: { id: organizationId },
-        select: { suspendedAt: true },
-      }),
+    const [sub, planCode, ads, lifecycle] = await Promise.all([
       getOrCreateSubscription(prisma, organizationId),
       getEffectivePlanCode(prisma, organizationId),
       shouldShowAds(prisma, organizationId),
+      getOrgLifecycleInfo(prisma, organizationId),
     ]);
     const plan = await getPlanByCode(prisma, planCode);
     const trialEndsAt = sub.trialEndsAt?.toISOString() ?? null;
@@ -71,18 +68,101 @@ export async function buildOrganizationModule(app: FastifyInstance) {
         ? Math.max(0, Math.ceil((sub.trialEndsAt.getTime() - Date.now()) / 86_400_000))
         : null;
     return {
-      state:
-        org?.suspendedAt || sub.status === 'suspended'
-          ? 'locked'
-          : sub.status === 'trialing'
-            ? 'trialing'
-            : 'active',
+      ...lifecycle,
       planCode,
       planName: plan?.name ?? planCode,
       trialEndsAt,
       daysLeftInTrial,
       showAds: ads,
     };
+  });
+
+  // POST /api/v1/organizations/free-cycle-pick — switch which collected
+  // flock the free_cycle pick-gate treats as fully writable
+  // (docs/designs/free-cycle-monetization.md). Re-pick is allowed only
+  // until the first NON-minimal flock-child record (anything outside
+  // mortality/feed/water records — growth, vaccination, financial,
+  // medication, environmental, tasks, sales, procurement, chick
+  // additions) is written against the CURRENT pick; each re-pick
+  // increments freeCyclePickCount for analytics/support.
+  app.post('/free-cycle-pick', { preHandler: [authenticate, requireRole('owner', 'manager')] }, async (request, reply) => {
+    const organizationId = getOrganizationId(request);
+    const { flockId } = z.object({ flockId: z.string().uuid() }).parse(request.body);
+
+    // Pass/override-aware: an active tier pass lifts the org off
+    // free_cycle — there is no pick to change.
+    const tier = await effectiveTierCode(prisma, organizationId);
+    if (tier !== 'free_cycle') {
+      return reply.status(400).send({
+        error: 'NOT_FREE_CYCLE',
+        message: 'Flock selection only applies while your organization is on the Free Cycle.',
+      });
+    }
+
+    const org = await prisma.organization.findUnique({
+      where: { id: organizationId },
+      select: { freeCycleFlockId: true, freeCyclePickCount: true },
+    });
+    if (!org?.freeCycleFlockId) {
+      return reply.status(409).send({ error: 'NO_PICK', message: 'No flock is currently selected.' });
+    }
+    if (org.freeCycleFlockId === flockId) {
+      return { freeCycleFlockId: flockId, freeCyclePickCount: org.freeCyclePickCount, unchanged: true };
+    }
+
+    // The pick locks once the current pick has real (non-welfare) data.
+    const nonMinimalChecks = await Promise.all([
+      prisma.flockChickAddition.findFirst({ where: { flockId: org.freeCycleFlockId }, select: { id: true } }),
+      prisma.growthRecord.findFirst({ where: { flockId: org.freeCycleFlockId }, select: { id: true } }),
+      prisma.feedPurchase.findFirst({ where: { flockId: org.freeCycleFlockId }, select: { id: true } }),
+      prisma.feedBag.findFirst({ where: { flockId: org.freeCycleFlockId }, select: { id: true } }),
+      prisma.vaccinationEvent.findFirst({ where: { flockId: org.freeCycleFlockId }, select: { id: true } }),
+      // System-generated financial rows (chick purchase at flock
+      // create, sale auto-entries) aren't user activity.
+      prisma.financialRecord.findFirst({ where: { flockId: org.freeCycleFlockId, isSystemGenerated: false }, select: { id: true } }),
+      prisma.medicationRecord.findFirst({ where: { flockId: org.freeCycleFlockId }, select: { id: true } }),
+      prisma.environmentalRecord.findFirst({ where: { flockId: org.freeCycleFlockId }, select: { id: true } }),
+      prisma.flockTask.findFirst({ where: { flockId: org.freeCycleFlockId }, select: { id: true } }),
+      prisma.saleRecord.findFirst({ where: { flockId: org.freeCycleFlockId }, select: { id: true } }),
+    ]);
+    if (nonMinimalChecks.some(Boolean)) {
+      return reply.status(409).send({
+        error: 'PICK_LOCKED',
+        message: 'Your selected flock already has records, so the selection can no longer be changed. Record data on another flock only after upgrading.',
+      });
+    }
+
+    // Target must be a live flock in this org. Pending flocks are
+    // pickable too — the design lets a free_cycle org stage a pending
+    // flock and pick it (it stays read-only until collected).
+    const target = await prisma.broilerFlock.findFirst({
+      where: { id: flockId, organizationId },
+      select: { id: true, status: true },
+    });
+    if (!target) return reply.status(404).send({ error: 'NOT_FOUND' });
+    if (target.status !== 'active') {
+      return reply.status(400).send({
+        error: 'FLOCK_NOT_PICKABLE',
+        message: 'Only an active flock can be selected for the Free Cycle.',
+      });
+    }
+
+    const pickCount = org.freeCyclePickCount + 1;
+    await prisma.$transaction(async (tx: any) => {
+      await tx.organization.update({
+        where: { id: organizationId },
+        data: { freeCycleFlockId: flockId, freeCyclePickCount: pickCount },
+      });
+      await tx.orgLifecycleEvent.create({
+        data: {
+          organizationId,
+          event: 'free_cycle_pick',
+          metadata: { from: org.freeCycleFlockId, to: flockId, pickCount },
+        },
+      });
+    });
+
+    return { freeCycleFlockId: flockId, freeCyclePickCount: pickCount };
   });
 
   // PATCH /api/v1/organizations/me — update org settings (owner only)
