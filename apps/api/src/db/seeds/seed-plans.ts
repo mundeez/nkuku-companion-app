@@ -148,20 +148,18 @@ export async function seedPlans(prisma: PrismaClient) {
   // collection stamps the window. Staff can still flip it per-org/per-plan
   // via the platform flags console — update:{} keeps their edits.
   //
-  // DEFAULT OFF for now: the untimed shape is only safe once the
-  // activation-stamping endpoint (/broiler-flocks/:id/collect) and the
-  // ~90d/180d archive sweep ship — until then an untimed trialing sub
-  // never expires (cron skips null trialEndsAt) and would grant
-  // Business-tier features indefinitely. Flip enabledByDefault to true
-  // (or enable per-org for early testing) when those land.
+  // DEFAULT ON since v1.65.0 (Phase 5 rollout): the collect endpoint and
+  // archive sweep are live, so untimed trialing subs can no longer
+  // persist indefinitely. Set enabledByDefault=false to roll back to
+  // signup-anchored trials for new signups.
   await prisma.featureFlag.upsert({
     where: { key: 'ACTIVATION_TRIAL_ENABLED' },
     update: {},
     create: {
       key: 'ACTIVATION_TRIAL_ENABLED',
       description:
-        'Anchor the signup trial to the org\'s first flock collection instead of signup (free-cycle monetization). Requires the collect endpoint + archive sweep before enabling globally.',
-      enabledByDefault: false,
+        'Anchor the signup trial to the org\'s first flock collection instead of signup (free-cycle monetization). Safe since the collect endpoint + archive sweep shipped (v1.63.0+).',
+      enabledByDefault: true,
       planOverrides: {},
       orgOverrides: {},
     },
