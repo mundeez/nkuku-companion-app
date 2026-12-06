@@ -395,6 +395,7 @@ export async function buildSaleRecordModule(app: FastifyInstance) {
 
     const record = await findSaleScoped(id, organizationId);
     if (!record) return reply.status(404).send({ error: 'NOT_FOUND' });
+    if (await assertFlockWritable(prisma, request, reply, record.flockId)) return;
 
     const total = Number(record.totalAmountZmw);
     const paidSoFar = Number(record.amountPaidZmw ?? 0);
@@ -466,6 +467,7 @@ export async function buildSaleRecordModule(app: FastifyInstance) {
 
     const record = await findSaleScoped(id, organizationId);
     if (!record) return reply.status(404).send({ error: 'NOT_FOUND' });
+    if (await assertFlockWritable(prisma, request, reply, record.flockId)) return;
     const payment = await prisma.salePayment.findFirst({ where: { id: paymentId, saleRecordId: id } });
     if (!payment) return reply.status(404).send({ error: 'NOT_FOUND' });
 

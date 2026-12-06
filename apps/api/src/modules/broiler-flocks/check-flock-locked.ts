@@ -40,7 +40,7 @@ export const PENDING_FLOCK_MESSAGE =
   'This flock needs to be changed from pending to collected before it can be accessed.';
 const PICKED_FLOCK_MESSAGE =
   'This flock is not selected for your Free Cycle. Select it under Free Cycle or upgrade to unlock all flocks.';
-const MINIMAL_WRITE_MESSAGE =
+export const MINIMAL_WRITE_MESSAGE =
   'Your Free Cycle write window has ended. Only mortality, feed, and water records can be updated — upgrade to restore full access.';
 const LOCKED_MESSAGE =
   'Your subscription is suspended. Only mortality, feed, and water records on active flocks remain writable.';
@@ -155,6 +155,7 @@ export async function evaluateFlockWrite(
   prisma: any,
   request: any,
   flockId: string,
+  methodOverride?: string,
 ): Promise<Decision> {
   const authUser = request.authUser;
   if (!authUser || authUser.impersonation) return ALLOW;
@@ -168,7 +169,10 @@ export async function evaluateFlockWrite(
   if (!flock) return ALLOW;
 
   const ctx = await getWriteContext(prisma, request);
-  const method = String(request.method || 'GET').toUpperCase();
+  // methodOverride lets bulk endpoints report their semantic action —
+  // POST /bulk {action:'delete'} must evaluate as DELETE or welfare-path
+  // POST semantics would wrongly allow it.
+  const method = String(methodOverride ?? request.method ?? 'GET').toUpperCase();
   const path = requestPath(request);
   const welfareWrite =
     isWelfarePath(path) && (method === 'POST' || method === 'PATCH');

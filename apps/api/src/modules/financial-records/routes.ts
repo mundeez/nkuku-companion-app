@@ -339,6 +339,16 @@ export async function buildFinancialRecordModule(app: FastifyInstance) {
         include: { flock: { select: { organizationId: true } } },
       });
       const validRecords = records.filter((r: any) => r.flock.organizationId === organizationId);
+
+      // Flock write gate — bulk delete evaluates as DELETE per unique
+      // org-owned flock; first denial wins.
+      for (const flockId of new Set<string>(validRecords.map((r: any) => r.flockId))) {
+        const decision = await evaluateFlockWrite(prisma, request, flockId, 'DELETE');
+        if (!decision.allow) {
+          return reply.status(decision.status).send({ error: decision.error, message: decision.message });
+        }
+      }
+
       const validIds = validRecords.map((r: any) => r.id);
 
       await prisma.$transaction(async (tx: any) => {

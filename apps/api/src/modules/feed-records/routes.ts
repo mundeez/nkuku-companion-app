@@ -320,6 +320,23 @@ export async function buildFeedRecordModule(app: FastifyInstance) {
         where: { id: { in: body.ids } },
         include: { flock: { select: { organizationId: true } } },
       });
+
+      // Flock write gate — bulk delete evaluates as DELETE per unique
+      // org-owned flock; first denial wins.
+      const delFlockIds = [
+        ...new Set<string>(
+          records
+            .filter((r: any) => r.flock.organizationId === organizationId)
+            .map((r: any) => r.flockId),
+        ),
+      ];
+      for (const flockId of delFlockIds) {
+        const decision = await evaluateFlockWrite(prisma, request, flockId, 'DELETE');
+        if (!decision.allow) {
+          return reply.status(decision.status).send({ error: decision.error, message: decision.message });
+        }
+      }
+
       const validIds = records
         .filter((r: any) => r.flock.organizationId === organizationId)
         .map((r: any) => r.id);

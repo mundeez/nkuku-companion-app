@@ -22,7 +22,7 @@ import { tryDecodeStaffToken } from '../../core/staff-auth/staff-auth.service.js
 import { getMaintenanceMode } from '../../core/platform-flags/flags.service.js';
 import { createSignupTrialSubscription } from '../../core/billing/billing.service.js';
 import { PLAN_CODES } from '../../core/billing/plans.js';
-import { isSetupTierExemptPath, orgHasPaidAccess } from '../../core/billing/feature-gate.js';
+import { isSetupTierExemptPath, orgHasPaidAccess, pathPrefixMatch } from '../../core/billing/feature-gate.js';
 import { touchOrgActivityOnLogin } from '../organizations/lifecycle.service.js';
 
 const LoginSchema = z.object({
@@ -1637,11 +1637,11 @@ export async function authenticate(request: any, reply: any) {
         if (isMutation) {
           const url = (request.url as string) || '';
           const baseExempt =
-            url.startsWith('/api/v1/auth/') ||
-            url.startsWith('/api/v1/billing/') ||
-            url.startsWith('/api/v1/support/') ||
-            url.startsWith('/api/v1/me') ||
-            url.startsWith('/api/v1/announcements/');
+            pathPrefixMatch(url, '/api/v1/auth/') ||
+            pathPrefixMatch(url, '/api/v1/billing/') ||
+            pathPrefixMatch(url, '/api/v1/support/') ||
+            pathPrefixMatch(url, '/api/v1/me') ||
+            pathPrefixMatch(url, '/api/v1/announcements/');
 
           // Archive read-only lock (free-cycle monetization, OQ-5):
           // archivedAt orgs get NO writes — stricter than the billing
@@ -1671,9 +1671,9 @@ export async function authenticate(request: any, reply: any) {
           // Impersonation tokens are exempt — staff must be able to inspect
           // and repair a locked tenant (same rule as ORG_SUSPENDED).
           const welfareExempt =
-            url.startsWith('/api/v1/mortality-events') ||
-            url.startsWith('/api/v1/feed-records') ||
-            url.startsWith('/api/v1/water-records');
+            pathPrefixMatch(url, '/api/v1/mortality-events') ||
+            pathPrefixMatch(url, '/api/v1/feed-records') ||
+            pathPrefixMatch(url, '/api/v1/water-records');
           const exempt = baseExempt || welfareExempt;
           if (!payload.impersonation && !exempt) {
             const planSub = await prisma.subscription.findFirst({

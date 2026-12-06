@@ -211,6 +211,36 @@ describe('evaluateFlockWrite — free_cycle pick gate + minimal-write', () => {
     expect(d.allow).toBe(true);
   });
 
+  it('bulk delete evaluates as DELETE — POST /bulk {action:delete} cannot ride welfare POST semantics', async () => {
+    const org = await freeCycleOrg('fc-bulk', new Date(Date.now() - 86400000)); // minimal-write
+    const pickedFlock = await mkFlock(org.id, 'bulkpick', { chicksCollected: true, collectionDate: new Date() });
+    await prisma.organization.update({ where: { id: org.id }, data: { freeCycleFlockId: pickedFlock.id } });
+
+    // Same URL + POST as a welfare create — but the bulk delete branch
+    // passes methodOverride 'DELETE', so minimal-write must deny it.
+    const bulkDelete = await evaluateFlockWrite(
+      prisma,
+      req(org.id, 'POST', '/api/v1/feed-records/bulk'),
+      pickedFlock.id,
+      'DELETE',
+    );
+    expect(bulkDelete.allow).toBe(false);
+    if (!bulkDelete.allow) expect(bulkDelete.error).toBe('MINIMAL_WRITE');
+
+    // And on a non-picked flock in NORMAL mode, bulk delete is denied
+    // while the welfare create stays allowed.
+    const org2 = await freeCycleOrg('fc-bulk2', new Date(Date.now() + 30 * 86400000));
+    const pick2 = await mkFlock(org2.id, 'bulknp-pick', { chicksCollected: true, collectionDate: new Date() });
+    const other2 = await mkFlock(org2.id, 'bulknp-other', { chicksCollected: true, collectionDate: new Date() });
+    await prisma.organization.update({ where: { id: org2.id }, data: { freeCycleFlockId: pick2.id } });
+
+    const create = await evaluateFlockWrite(prisma, req(org2.id, 'POST', '/api/v1/feed-records/bulk'), other2.id);
+    expect(create.allow).toBe(true);
+    const del = await evaluateFlockWrite(prisma, req(org2.id, 'POST', '/api/v1/feed-records/bulk'), other2.id, 'DELETE');
+    expect(del.allow).toBe(false);
+    if (!del.allow) expect(del.error).toBe('FLOCK_NOT_PICKED');
+  });
+
   it('past currentPeriodEnd → minimal-write on every flock', async () => {
     const org = await freeCycleOrg('fc2', new Date(Date.now() - 86400000));
     const pickedFlock = await mkFlock(org.id, 'picked2', { chicksCollected: true, collectionDate: new Date() });

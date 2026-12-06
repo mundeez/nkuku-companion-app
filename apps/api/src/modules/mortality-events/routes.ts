@@ -367,6 +367,16 @@ export async function buildMortalityEventModule(app: FastifyInstance) {
         include: { flock: { select: { organizationId: true } } },
       });
       const validEvents = events.filter((e: any) => e.flock.organizationId === organizationId);
+
+      // Flock write gate — bulk delete evaluates as DELETE per unique
+      // org-owned flock; first denial wins.
+      for (const flockId of new Set<string>(validEvents.map((e: any) => e.flockId))) {
+        const decision = await evaluateFlockWrite(prisma, request, flockId, 'DELETE');
+        if (!decision.allow) {
+          return reply.status(decision.status).send({ error: decision.error, message: decision.message });
+        }
+      }
+
       const validIds = validEvents.map((e: any) => e.id);
 
       await prisma.$transaction(async (tx: any) => {

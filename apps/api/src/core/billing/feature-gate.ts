@@ -62,8 +62,18 @@ export const SETUP_TIER_EXEMPT_PREFIXES = [
   '/api/v1/sale-records',
 ];
 
+/**
+ * Segment-boundary prefix match: '/api/v1/me' must NOT match
+ * '/api/v1/media', and '/api/v1/account' must NOT match '/api/v1/accounts'.
+ */
+export function pathPrefixMatch(url: string, prefix: string): boolean {
+  const path = url.split('?')[0];
+  if (prefix.endsWith('/')) return path.startsWith(prefix);
+  return path === prefix || path.startsWith(`${prefix}/`);
+}
+
 export function isSetupTierExemptPath(url: string): boolean {
-  return SETUP_TIER_EXEMPT_PREFIXES.some((p) => url.startsWith(p));
+  return SETUP_TIER_EXEMPT_PREFIXES.some((p) => pathPrefixMatch(url, p));
 }
 
 /**

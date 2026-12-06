@@ -9,7 +9,7 @@ import { calculateItemsRequired } from '../../core/calculation-engine/index.js';
 import { AuditService } from '../../core/finance/audit.service.js';
 import { JournalEngine } from '../../core/double-entry/journal.engine.js';
 import { AutoPostService } from '../../core/double-entry/auto-post.service.js';
-import { checkFlockWritable, assertFlockWritable, getWriteContext, PENDING_FLOCK_MESSAGE } from './check-flock-locked.js';
+import { checkFlockWritable, assertFlockWritable, getWriteContext, PENDING_FLOCK_MESSAGE, MINIMAL_WRITE_MESSAGE } from './check-flock-locked.js';
 import { orgHasPaidAccess } from '../../core/billing/feature-gate.js';
 import { getTrialDays } from '../../core/billing/billing.service.js';
 import { isEnabled } from '../../core/feature-flags/flag.service.js';
@@ -874,12 +874,28 @@ export async function buildBroilerFlockModule(app: FastifyInstance) {
       : flock.collectionDate
         ? new Date(flock.collectionDate)
         : new Date();
+    // A future collectionDate would make the uncollect 24h window
+    // effectively permanent — reject it (1-day skew tolerance).
+    if (collectionDate.getTime() > Date.now() + 86_400_000) {
+      return reply.status(400).send({
+        error: 'INVALID_COLLECTION_DATE',
+        message: 'collectionDate cannot be in the future.',
+      });
+    }
 
     const org = await prisma.organization.findUnique({
       where: { id: organizationId },
       select: { firstFlockActivatedAt: true, freeCycleFlockId: true },
     });
     const firstActivation = org?.firstFlockActivatedAt == null;
+
+    // Collect is the monetization-relevant activation transition — a
+    // minimal-write (post-outer-bound) free_cycle org must not collect
+    // new flocks; only welfare records remain writable.
+    const wctx = await getWriteContext(prisma, request);
+    if (wctx.minimalWrite) {
+      return reply.status(402).send({ error: 'MINIMAL_WRITE', message: MINIMAL_WRITE_MESSAGE });
+    }
 
     const updated = await prisma.$transaction(async (tx: any) => {
       const f = await tx.broilerFlock.update({
@@ -907,7 +923,16 @@ export async function buildBroilerFlockModule(app: FastifyInstance) {
         });
         if (trialSub) {
           const trialDays = await getTrialDays(prisma);
-          const anchoredEnd = new Date(Date.now() + trialDays * 86_400_000);
+          // Anchor to the FIRST EVER activation, not this collect — a
+          // collect→uncollect→re-collect cycle must not extend the trial
+          // (the prior first_flock_activated event survives uncollect).
+          const priorActivation = await tx.orgLifecycleEvent.findFirst({
+            where: { organizationId, event: 'first_flock_activated' },
+            orderBy: { createdAt: 'asc' },
+            select: { createdAt: true },
+          });
+          const anchorBase = priorActivation?.createdAt ?? new Date();
+          const anchoredEnd = new Date(anchorBase.getTime() + trialDays * 86_400_000);
           const trialEndsAt =
             trialSub.trialEndsAt && trialSub.trialEndsAt > anchoredEnd ? trialSub.trialEndsAt : anchoredEnd;
           await tx.subscription.update({
@@ -964,6 +989,11 @@ export async function buildBroilerFlockModule(app: FastifyInstance) {
     if (!flock) return reply.status(404).send({ error: 'NOT_FOUND' });
     if (!flock.chicksCollected) {
       return reply.status(409).send({ error: 'NOT_COLLECTED', message: 'This flock is not collected.' });
+    }
+    // Only live flocks can un-collect — a sold/completed/cancelled flock
+    // has ended its lifecycle; reverting collection would corrupt state.
+    if (flock.status !== 'active') {
+      return reply.status(400).send({ error: 'FLOCK_NOT_ACTIVE', message: 'Only an active flock can be un-collected.' });
     }
 
     const paidAccess = await orgHasPaidAccess(prisma, organizationId);
