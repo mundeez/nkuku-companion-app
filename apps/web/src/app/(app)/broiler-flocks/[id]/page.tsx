@@ -32,6 +32,10 @@ import { AttachmentPanel } from "@/components/attachments/AttachmentPanel";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Checkbox } from "@/components/ui/checkbox";
 import { AdSlot } from "@/components/ads/AdSlot";
+import { CollectFlockToggle } from "@/components/free-cycle/CollectFlockToggle";
+import { PendingFlockNotice } from "@/components/free-cycle/PendingFlockNotice";
+import { MinimalWriteBadge } from "@/components/free-cycle/MinimalWriteBadge";
+import { PickFlockButton } from "@/components/free-cycle/PickFlockDialog";
 
 const CHICK_ADDITION_LABELS: Record<ChickAdditionReason, string> = {
   hatchery_extra: "Hatchery extras (free)",
@@ -384,6 +388,11 @@ export default function FlockDetailPage() {
             })()}
           </div>
         </div>
+        <div className="flex items-center gap-2 shrink-0">
+          <MinimalWriteBadge />
+          <PickFlockButton />
+          <CollectFlockToggle flockId={flock.id} chicksCollected={flock.chicksCollected} status={flock.status} />
+        </div>
         {canCreateEdit && flock.status === "active" && (
           <Button variant="default" onClick={openCompleteDialog} className="bg-green-600 hover:bg-green-700">
             <CheckCircle className="h-4 w-4 mr-2" />
@@ -406,6 +415,8 @@ export default function FlockDetailPage() {
       </div>
 
       {error && <div className="mb-4 p-4 rounded-lg bg-destructive/10 text-destructive text-sm">{error}</div>}
+
+      <PendingFlockNotice flockId={flock.id} chicksCollected={flock.chicksCollected} />
 
       <div className="grid grid-cols-2 md:grid-cols-5 gap-4 mb-6">
         <Card><CardContent className="pt-6">

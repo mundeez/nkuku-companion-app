@@ -42,6 +42,12 @@ class PlanLimitInfo {
   /// Plan code the org is currently on, e.g. 'free'.
   final String? currentPlan;
 
+  /// Machine code from the 402 body (`code` or `error` field), e.g.
+  /// 'PLAN_LIMIT_REACHED', 'SUBSCRIPTION_REQUIRED', or the Phase 4
+  /// access gates 'PENDING_FLOCK' / 'FLOCK_NOT_PICKED' / 'MINIMAL_WRITE'
+  /// / 'ORG_ARCHIVED' / 'SETUP_INCOMPLETE'. Null when absent.
+  final String? code;
+
   const PlanLimitInfo({
     required this.message,
     this.limit,
@@ -49,6 +55,7 @@ class PlanLimitInfo {
     this.max,
     this.feature,
     this.currentPlan,
+    this.code,
   });
 
   static const _fallbackMessage =
@@ -63,6 +70,7 @@ class PlanLimitInfo {
         max: (data['max'] as num?)?.toInt(),
         feature: data['feature']?.toString(),
         currentPlan: data['currentPlan']?.toString(),
+        code: (data['code'] ?? data['error'])?.toString(),
       );
     }
     return const PlanLimitInfo(message: _fallbackMessage);

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   getBillingPlans,
   getSubscription,
@@ -10,11 +10,15 @@ import {
   getAddons,
   subscribeToAddon,
   cancelAddonApi,
+  purchaseTierPass,
+  getPassStatus,
+  type PassPlanCode,
 } from "@/lib/api/client";
+import { useOrgAccess } from "@/lib/api/hooks";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { CreditCard, Check, X, Zap, Crown, Loader2, ShieldOff, Sparkles, Building2 } from "lucide-react";
+import { CreditCard, Check, X, Zap, Crown, Loader2, ShieldOff, Sparkles, Building2, Ticket } from "lucide-react";
 
 interface Plan {
   code: string;
@@ -24,6 +28,7 @@ interface Plan {
     monthly: Record<string, number>;
     cycle_3mo: Record<string, number>;
     annual: Record<string, number>;
+    pass_7d?: Record<string, number>;
   };
   limits: {
     maxActiveFlocks: number;
@@ -78,6 +83,8 @@ const PLAN_ICONS: Record<string, any> = {
 
 // Display order for the tier cards — trial → basic → grower → business →
 // enterprise. Unknown codes sort to the end alphabetically.
+// `free_cycle` is excluded from the purchasable grid — it isn't self-serve;
+// the Free Cycle / 7-day-pass section below covers it.
 const PLAN_ORDER: Record<string, number> = {
   trial: 0,
   free: 0,
@@ -87,40 +94,65 @@ const PLAN_ORDER: Record<string, number> = {
   enterprise: 4,
 };
 
+const HIDDEN_PLAN_CODES = new Set(["free_cycle"]);
+
+// Tiers eligible for the 7-day pass purchase endpoint.
+const PASS_TIERS: PassPlanCode[] = ["basic", "grower", "business"];
+
+// Retired add-on — replaced by 7-day tier passes (free-cycle monetization).
+const RETIRED_ADDON_CODES = new Set(["remove_ads_addon"]);
+
 function planSortValue(code: string): number {
   return PLAN_ORDER[code] ?? 99;
 }
 
 export function BillingSettings() {
+  const { data: access } = useOrgAccess();
   const [plans, setPlans] = useState<Plan[]>([]);
   const [subscription, setSubscription] = useState<SubscriptionInfo | null>(null);
   const [invoices, setInvoices] = useState<any[]>([]);
   const [addons, setAddons] = useState<Addon[]>([]);
+  const [activePass, setActivePass] = useState<{ planCode: string; expiresAt: string; daysRemaining: number } | null>(null);
+  const [passMessage, setPassMessage] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [selectedCycle, setSelectedCycle] = useState<BillingCycle>("monthly");
   const [error, setError] = useState<string | null>(null);
+  const passSectionRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     loadData();
+    // ?pass=1 deep-link (from the org-gate dialog's "Get a 7-day pass" CTA)
+    // scrolls to the pass section once data has rendered.
+    if (typeof window !== "undefined" && window.location.search.includes("pass=1")) {
+      const t = setTimeout(() => {
+        passSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }, 400);
+      return () => clearTimeout(t);
+    }
   }, []);
 
   async function loadData() {
     try {
-      const [plansData, subData, invoicesData, addonsData] = await Promise.all([
+      const [plansData, subData, invoicesData, addonsData, passData] = await Promise.all([
         getBillingPlans(),
         getSubscription().catch(() => null),
         getInvoices().catch(() => []),
         getAddons().catch(() => ({ addons: [] })),
+        getPassStatus().catch(() => null),
       ]);
       setPlans(
-        [...plansData.plans].sort(
-          (a, b) => planSortValue(a.code) - planSortValue(b.code)
-        )
+        [...plansData.plans]
+          .filter((p) => !HIDDEN_PLAN_CODES.has(p.code))
+          .sort(
+            (a, b) => planSortValue(a.code) - planSortValue(b.code)
+          )
       );
       setSubscription(subData);
       setInvoices(invoicesData);
-      setAddons(addonsData.addons);
+      // remove_ads_addon is retired — replaced by 7-day tier passes.
+      setAddons(addonsData.addons.filter((a) => !RETIRED_ADDON_CODES.has(a.code)));
+      setActivePass(passData?.activePass ?? access?.activePass ?? null);
     } catch (err: any) {
       setError(err.message || "Failed to load billing data");
     } finally {
@@ -177,6 +209,35 @@ export function BillingSettings() {
     }
   }
 
+  async function handlePassPurchase(planCode: PassPlanCode) {
+    setActionLoading(`pass-${planCode}`);
+    setError(null);
+    setPassMessage(null);
+    try {
+      const result = await purchaseTierPass(
+        planCode,
+        undefined,
+        `${window.location.origin}/billing/callback`
+      );
+      if (result.checkout?.paymentLink) {
+        window.location.href = result.checkout.paymentLink;
+        return;
+      }
+      // No checkout link (e.g. zero-priced or invoice-only flow) — refresh
+      // pass/subscription state and show the checkout message if any.
+      setPassMessage(
+        result.checkout?.message ||
+          "Pass purchase recorded — it will activate once payment is confirmed."
+      );
+      await loadData();
+    } catch (err: any) {
+      // 400 NOT_FREE_CYCLE / PASS_ACTIVE / INVALID_PLAN etc. carry a message.
+      setError(err.body?.message || err.message || "Failed to purchase pass");
+    } finally {
+      setActionLoading(null);
+    }
+  }
+
   async function handleCancel() {
     if (!confirm("Are you sure you want to cancel your subscription? Your access will end at the end of the current period.")) return;
     setActionLoading("cancel");
@@ -200,6 +261,11 @@ export function BillingSettings() {
   }
 
   const currentPlanCode = subscription?.planCode || "trial";
+  const inFreeCycle =
+    access?.state === "free_cycle" || access?.state === "minimal_write";
+  const passPlans = plans.filter(
+    (p) => PASS_TIERS.includes(p.code as PassPlanCode) && (p.pricing.pass_7d?.ZMW ?? 0) > 0
+  );
 
   return (
     <div className="space-y-8">
@@ -268,6 +334,105 @@ export function BillingSettings() {
             )}
           </CardContent>
         </Card>
+      )}
+
+      {/* Free Cycle status banner */}
+      {access?.state === "free_cycle" && (
+        <div className="rounded-lg border border-emerald-300 bg-emerald-50 p-4 text-sm text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-200">
+          You&apos;re on the <strong>Free Cycle</strong> — pick your flock and
+          keep welfare records; upgrade anytime. House ads keep it free, and a
+          7-day pass below unlocks a paid tier temporarily.
+        </div>
+      )}
+      {access?.state === "minimal_write" && (
+        <div className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+          Your Free Cycle has reached its outer bound — you&apos;re in{" "}
+          <strong>minimal write mode</strong> (welfare records only). Buy a
+          7-day pass or choose a plan below to restore full access.
+        </div>
+      )}
+
+      {/* 7-day tier passes — free_cycle / minimal_write orgs */}
+      {inFreeCycle && (
+        <div ref={passSectionRef} className="scroll-mt-24">
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2 text-base">
+                <Ticket className="h-5 w-5" />
+                7-day tier pass
+              </CardTitle>
+              <p className="text-sm text-muted-foreground">
+                A short pass unlocks a paid tier for 7 days — full records,
+                financials, and no ads. One active pass at a time.
+              </p>
+            </CardHeader>
+            <CardContent>
+              {activePass ? (
+                <div className="mb-4 flex items-center gap-2 rounded-md border bg-muted/40 p-3 text-sm">
+                  <Badge>Active</Badge>
+                  <span>
+                    Pass active — <strong>{activePass.daysRemaining}</strong>{" "}
+                    day{activePass.daysRemaining === 1 ? "" : "s"} remaining (
+                    {activePass.planCode} tier)
+                  </span>
+                </div>
+              ) : (
+                <div className="grid gap-4 sm:grid-cols-3">
+                  {passPlans.map((plan) => {
+                    const Icon = PLAN_ICONS[plan.code] || CreditCard;
+                    const price = plan.pricing.pass_7d?.ZMW ?? 0;
+                    return (
+                      <div
+                        key={plan.code}
+                        className="rounded-lg border p-4 flex flex-col"
+                      >
+                        <div className="flex items-center gap-2 font-medium">
+                          <Icon className="h-4 w-4" />
+                          {plan.name}
+                        </div>
+                        <p className="mt-1 text-2xl font-bold">
+                          ZMW {price.toLocaleString()}
+                          <span className="text-sm font-normal text-muted-foreground">
+                            {" "}
+                            / 7 days
+                          </span>
+                        </p>
+                        <p className="mt-1 text-xs text-muted-foreground flex-1">
+                          {[
+                            plan.pricing.pass_7d?.BWP
+                              ? `BWP ${plan.pricing.pass_7d.BWP.toLocaleString()}`
+                              : null,
+                            plan.pricing.pass_7d?.USD
+                              ? `USD ${plan.pricing.pass_7d.USD.toLocaleString()}`
+                              : null,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </p>
+                        <Button
+                          size="sm"
+                          className="mt-3 w-full"
+                          disabled={actionLoading === `pass-${plan.code}`}
+                          onClick={() => handlePassPurchase(plan.code as PassPlanCode)}
+                        >
+                          {actionLoading === `pass-${plan.code}` ? (
+                            <Loader2 className="h-4 w-4 animate-spin mr-1" />
+                          ) : null}
+                          Buy 7-day pass
+                        </Button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              {passMessage && (
+                <p className="mt-3 text-sm text-emerald-700 dark:text-emerald-400">
+                  {passMessage}
+                </p>
+              )}
+            </CardContent>
+          </Card>
+        </div>
       )}
 
       {/* Billing Cycle Selector */}

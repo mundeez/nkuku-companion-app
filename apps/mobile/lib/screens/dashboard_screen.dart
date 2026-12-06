@@ -179,6 +179,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
           TrialBadge(access: _access!),
           const SizedBox(height: 12),
         ],
+        // Phase 4: free-cycle orgs get an informational badge (the app
+        // stays fully usable — per-flock gates are enforced by the API).
+        if (_access?.state == 'free_cycle') ...[
+          FreeCycleBadge(access: _access!),
+          const SizedBox(height: 12),
+        ],
         for (final a in _announcements) ...[
           AnnouncementCard(
             announcement: a,

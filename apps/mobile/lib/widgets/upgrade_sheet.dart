@@ -41,6 +41,12 @@ class UpgradeSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    // Phase 4: 402s can also be access gates (PENDING_FLOCK,
+    // FLOCK_NOT_PICKED, MINIMAL_WRITE, ORG_ARCHIVED, SETUP_INCOMPLETE) —
+    // those aren't plan limits, so the sheet title/CTA reflect that the
+    // fix happens on the web, not necessarily an upgrade.
+    final isPlanLimit =
+        info.code == null || info.code == 'PLAN_LIMIT_REACHED';
     return SafeArea(
       child: Padding(
         padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
@@ -58,7 +64,7 @@ class UpgradeSheet extends StatelessWidget {
                 const SizedBox(width: 12),
                 Expanded(
                   child: Text(
-                    'Plan limit reached',
+                    isPlanLimit ? 'Plan limit reached' : 'Action needed',
                     style: theme.textTheme.titleLarge,
                   ),
                 ),
@@ -99,7 +105,7 @@ class UpgradeSheet extends StatelessWidget {
                   );
                 },
                 icon: const Icon(Icons.open_in_new),
-                label: const Text('Upgrade on the web'),
+                label: Text(isPlanLimit ? 'Upgrade on the web' : 'Manage on the web'),
               ),
             const SizedBox(height: 8),
             TextButton(

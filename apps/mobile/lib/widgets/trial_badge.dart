@@ -70,3 +70,70 @@ class TrialBadge extends StatelessWidget {
     );
   }
 }
+
+/// "Free Cycle" banner shown on the home screen while
+/// `OrgAccess.state == 'free_cycle'` (Free-Cycle Monetization Phase 4).
+///
+/// Free-cycle orgs keep full app access — the API gates record mutations
+/// per flock — so this is informational only. Tapping opens the web app
+/// (flock/billing management lives there; there is no in-app picker or
+/// billing screen). In `strict` iOS-review mode the banner is
+/// display-only.
+class FreeCycleBadge extends StatelessWidget {
+  final OrgAccess access;
+
+  const FreeCycleBadge({super.key, required this.access});
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final pass = access.activePass;
+    final label = pass != null && pass.daysRemaining != null
+        ? 'Free Cycle — ${pass.daysRemaining} day'
+            '${pass.daysRemaining == 1 ? '' : 's'} of ${pass.planCode.isNotEmpty ? pass.planCode : 'tier'} pass left'
+        : 'Free Cycle — manage your flock on the web';
+
+    return Card(
+      color: Colors.blue.withValues(alpha: 0.12),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: Colors.blue.withValues(alpha: 0.4)),
+      ),
+      elevation: 0,
+      margin: EdgeInsets.zero,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: appStoreModeStrict
+            ? null
+            : () => launchUrl(
+                  Uri.parse(ApiService.billingUrl),
+                  mode: LaunchMode.externalApplication,
+                ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          child: Row(
+            children: [
+              const Icon(Icons.card_giftcard, color: Colors.blue, size: 20),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  label,
+                  style: theme.textTheme.bodyMedium
+                      ?.copyWith(fontWeight: FontWeight.w600),
+                ),
+              ),
+              if (!appStoreModeStrict)
+                Text(
+                  'Manage on web',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.primary,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

@@ -16,6 +16,16 @@ export class ApiRequestError extends Error {
   }
 }
 
+const ORG_GATE_CODES = new Set([
+  "PENDING_FLOCK",
+  "FLOCK_NOT_PICKED",
+  "MINIMAL_WRITE",
+  "ORG_ARCHIVED",
+  "SETUP_INCOMPLETE",
+  "PICK_LOCKED",
+  "UNCOLLECT_WINDOW_CLOSED",
+]);
+
 function notifyIfPlanLimit(status: number, body: any) {
   if (typeof window === "undefined" || status !== 402) return;
   if (body?.error === "PLAN_LIMIT_REACHED") {
@@ -29,6 +39,11 @@ function notifyIfPlanLimit(status: number, body: any) {
     window.dispatchEvent(
       new CustomEvent("nkuku:subscription-required", { detail: body })
     );
+  } else if (ORG_GATE_CODES.has(body?.error) || ORG_GATE_CODES.has(body?.code)) {
+    // Free-cycle monetization Phase 4: flock/lifecycle gates return 402
+    // with a human-readable `message`. UpgradePromptProvider shows a
+    // dialog and routes to billing or the flock page as appropriate.
+    window.dispatchEvent(new CustomEvent("nkuku:org-gate", { detail: body }));
   }
 }
 
@@ -497,6 +512,7 @@ export async function getBillingPlans() {
         monthly: Record<string, number>;
         cycle_3mo: Record<string, number>;
         annual: Record<string, number>;
+        pass_7d: Record<string, number>;
       };
       limits: {
         maxActiveFlocks: number;
@@ -567,12 +583,41 @@ export async function cancelAddonApi(code: string) {
   });
 }
 
-// ── Organization access state (P4) ──
+// ── Organization access state (P4 + Free-Cycle Phase 4) ──
 
-export type OrgAccessState = "active" | "trialing" | "locked";
+export type OrgAccessState =
+  | "active"
+  | "trialing"
+  | "locked"
+  | "free_cycle"
+  | "minimal_write";
+
+export type OrgLifecycleState =
+  | "setup"
+  | "trialing"
+  | "free_cycle"
+  | "free_cycle_minimal_write"
+  | "past_due"
+  | "active"
+  | "suspended"
+  | "archived";
 
 export type OrgAccess = {
   state: OrgAccessState;
+  // Phase 4 fields — optional because the /billing/subscription fallback
+  // in getOrgAccess() predates them and leaves them undefined.
+  lifecycleState?: OrgLifecycleState;
+  firstFlockActivatedAt?: string | null;
+  freeCycleFlockId?: string | null;
+  freeCyclePickCount?: number;
+  minimalWrite?: boolean;
+  setupWarnedAt?: string | null;
+  archivedAt?: string | null;
+  activePass?: {
+    planCode: string;
+    expiresAt: string;
+    daysRemaining: number;
+  } | null;
   planCode: "trial" | "basic" | "grower" | "business" | "enterprise" | string;
   planName: string;
   trialEndsAt: string | null;
@@ -625,6 +670,77 @@ export async function getOrgAccess(): Promise<OrgAccess> {
     daysLeftInTrial,
     showAds: sub.adsShown === true,
   };
+}
+
+// ── Flock collection + Free Cycle pick (Phase 4) ──
+
+/** POST /broiler-flocks/:id/collect — mark a pending flock as collected.
+ * Idempotent; anchors the org's trial/free-cycle activation. */
+export async function collectFlock(id: string, collectionDate?: string) {
+  return apiFetch<any>(`/api/v1/broiler-flocks/${id}/collect`, {
+    method: "POST",
+    body: JSON.stringify(collectionDate ? { collectionDate } : {}),
+  });
+}
+
+/** POST /broiler-flocks/:id/uncollect — revert a collection.
+ * Throws ApiRequestError with 402 UNCOLLECT_WINDOW_CLOSED / 409 NOT_COLLECTED. */
+export async function uncollectFlock(id: string) {
+  return apiFetch<any>(`/api/v1/broiler-flocks/${id}/uncollect`, {
+    method: "POST",
+    body: "{}",
+  });
+}
+
+/** POST /organizations/free-cycle-pick — choose which flock the Free Cycle
+ * pick-gate treats as fully writable. Errors: 400 NOT_FREE_CYCLE,
+ * 404 NO_PICK, 409 PICK_LOCKED. */
+export async function pickFreeCycleFlock(flockId: string) {
+  return apiFetch<{
+    freeCycleFlockId: string;
+    freeCyclePickCount: number;
+    unchanged?: boolean;
+  }>("/api/v1/organizations/free-cycle-pick", {
+    method: "POST",
+    body: JSON.stringify({ flockId }),
+  });
+}
+
+// ── 7-day tier passes (Free Cycle monetization) ──
+
+export type PassPlanCode = "basic" | "grower" | "business";
+export type MomoOperator = "mtn" | "airtel" | "zamtel";
+
+/** POST /billing/pass/purchase — buy a 7-day tier pass (free_cycle orgs).
+ * Errors: 400 NOT_FREE_CYCLE / PASS_ACTIVE / INVALID_PLAN / VALIDATION_ERROR. */
+export async function purchaseTierPass(
+  planCode: PassPlanCode,
+  momoOperator?: MomoOperator,
+  redirectUrl?: string
+) {
+  return apiFetch<{
+    invoice: any;
+    checkout: {
+      paymentLink?: string;
+      txRef: string;
+      success: boolean;
+      message?: string;
+    } | null;
+  }>("/api/v1/billing/pass/purchase", {
+    method: "POST",
+    body: JSON.stringify({ planCode, momoOperator, redirectUrl }),
+  });
+}
+
+/** GET /billing/pass/status — active tier pass + days remaining. */
+export async function getPassStatus() {
+  return apiFetch<{
+    activePass: {
+      planCode: string;
+      expiresAt: string;
+      daysRemaining: number;
+    } | null;
+  }>("/api/v1/billing/pass/status");
 }
 
 // ── Feature flags (P4) ──

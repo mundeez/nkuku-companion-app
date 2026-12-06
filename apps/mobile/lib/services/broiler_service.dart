@@ -203,6 +203,31 @@ class BroilerService {
     return res.data as Map<String, dynamic>;
   }
 
+  /// Marks chicks as collected (POST /:id/collect — Free-Cycle
+  /// Monetization Phase 4 flock activation). This is what starts the
+  /// flock's clock and anchors the org's trial/free-cycle window.
+  /// Owner/manager only; pending flocks get 402 PENDING_FLOCK on record
+  /// mutations until this is called.
+  static Future<BroilerFlock> collectFlock(String id) async {
+    final res = await ApiService.dio
+        .post('/api/v1/broiler-flocks/$id/collect', data: const {});
+    _assertOk(res);
+    ConnectivityService.instance.markOnline();
+    final payload = res.data is Map ? (res.data['flock'] ?? res.data) : res.data;
+    return BroilerFlock.fromJson(payload as Map<String, dynamic>);
+  }
+
+  /// Reverts chick collection (POST /:id/uncollect). Only permitted while
+  /// this activation is still the org's sole activation anchor.
+  static Future<BroilerFlock> uncollectFlock(String id) async {
+    final res = await ApiService.dio
+        .post('/api/v1/broiler-flocks/$id/uncollect', data: const {});
+    _assertOk(res);
+    ConnectivityService.instance.markOnline();
+    final payload = res.data is Map ? (res.data['flock'] ?? res.data) : res.data;
+    return BroilerFlock.fromJson(payload as Map<String, dynamic>);
+  }
+
   static Future<void> deleteFlock(String id) async {
     try {
       final res = await ApiService.dio.delete('/api/v1/broiler-flocks/$id');

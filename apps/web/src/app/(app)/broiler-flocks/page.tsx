@@ -24,6 +24,7 @@ import { Badge } from "@/components/ui/badge";
 import { Plus, Pencil, Trash2, Eye, TrendingUp, AlertTriangle, DollarSign, Search } from "lucide-react";
 import { Skeleton } from "@/components/ui/skeleton";
 import { SearchInput } from "@/components/search-input";
+import { PickFlockButton } from "@/components/free-cycle/PickFlockDialog";
 
 interface FlockFormData {
   name: string;
@@ -253,12 +254,15 @@ export default function BroilerFlocksPage() {
             Manage your broiler flocks ({flocks.filter((f) => f.status === "active" && f.chicksCollected).length} active, {flocks.filter((f) => f.status === "active" && !f.chicksCollected).length} pending)
           </p>
         </div>
-        {canCreateEdit && (
-          <Button onClick={() => { setForm({ ...emptyForm, breedId: primaryBreed?.id || "" }); setCreateOpen(true); }}>
-            <Plus className="h-4 w-4 mr-2" />
-            New Flock
-          </Button>
-        )}
+        <div className="flex items-center gap-2">
+          <PickFlockButton />
+          {canCreateEdit && (
+            <Button onClick={() => { setForm({ ...emptyForm, breedId: primaryBreed?.id || "" }); setCreateOpen(true); }}>
+              <Plus className="h-4 w-4 mr-2" />
+              New Flock
+            </Button>
+          )}
+        </div>
       </div>
 
       {error && (

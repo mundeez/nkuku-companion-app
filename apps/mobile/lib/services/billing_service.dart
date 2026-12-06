@@ -68,22 +68,75 @@ class SubscriptionInfo {
       (limits['maxDocumentsPerRecord'] as num?)?.toInt() ?? -1;
 }
 
-/// Organization access state (P4), as returned by
-/// `GET /api/v1/organizations/me/access`:
+/// Active 7-day tier pass (Free-Cycle Monetization Phase 4), as embedded
+/// in `GET /api/v1/organizations/me/access` → `activePass`:
 /// ```
-/// { state: 'active'|'trialing'|'locked', planCode, planName,
-///   trialEndsAt, daysLeftInTrial, showAds }
+/// { planCode, expiresAt, daysRemaining }
+/// ```
+/// `planCode` is the tier the pass unlocks (e.g. 'grower'), not the
+/// invoice's 'tier_pass_7d' code.
+class OrgActivePass {
+  final String planCode;
+  final DateTime? expiresAt;
+  final int? daysRemaining;
+
+  const OrgActivePass({
+    required this.planCode,
+    this.expiresAt,
+    this.daysRemaining,
+  });
+
+  factory OrgActivePass.fromJson(Map<String, dynamic> json) {
+    return OrgActivePass(
+      planCode: json['planCode']?.toString() ?? '',
+      expiresAt:
+          DateTime.tryParse(json['expiresAt']?.toString() ?? ''),
+      daysRemaining: (json['daysRemaining'] as num?)?.toInt(),
+    );
+  }
+}
+
+/// Organization access state (P4 + Free-Cycle Monetization Phase 4), as
+/// returned by `GET /api/v1/organizations/me/access`:
+/// ```
+/// { state: 'active'|'trialing'|'locked'|'free_cycle'|'minimal_write',
+///   planCode, planName, trialEndsAt, daysLeftInTrial, showAds,
+///   lifecycleState, firstFlockActivatedAt, freeCycleFlockId,
+///   freeCyclePickCount, minimalWrite, setupWarnedAt, archivedAt,
+///   activePass: { planCode, expiresAt, daysRemaining } | null }
 /// ```
 /// `planCode` is one of 'trial'|'basic'|'grower'|'business'|'enterprise'
-/// in the P4 tier model ('free' is retired).
+/// in the P4 tier model ('free' is retired); Phase 4 adds the
+/// 'free_cycle' lifecycle state.
 class OrgAccess {
-  /// 'active' | 'trialing' | 'locked'
+  /// 'active' | 'trialing' | 'locked' | 'free_cycle' | 'minimal_write'
   final String state;
   final String planCode;
   final String planName;
   final DateTime? trialEndsAt;
   final int? daysLeftInTrial;
   final bool showAds;
+
+  // ── Phase 4 (free-cycle monetization) fields — all optional ──
+  /// Raw lifecycle state from the org record (may differ from the
+  /// gate-facing `state`, e.g. 'active' lifecycle + 'free_cycle' gate).
+  final String? lifecycleState;
+  final DateTime? firstFlockActivatedAt;
+
+  /// The single flock picked for the Free Cycle (free_cycle orgs only).
+  final String? freeCycleFlockId;
+  final int? freeCyclePickCount;
+
+  /// True when the org is in minimal-write mode (only mortality, feed
+  /// and water records can be updated). Also implied by
+  /// `state == 'minimal_write'` — see [isMinimalWrite].
+  final bool minimalWrite;
+
+  final DateTime? setupWarnedAt;
+  final DateTime? archivedAt;
+
+  /// Active 7-day tier pass, when the org has purchased one.
+  final OrgActivePass? activePass;
 
   const OrgAccess({
     required this.state,
@@ -92,12 +145,34 @@ class OrgAccess {
     this.trialEndsAt,
     this.daysLeftInTrial,
     required this.showAds,
+    this.lifecycleState,
+    this.firstFlockActivatedAt,
+    this.freeCycleFlockId,
+    this.freeCyclePickCount,
+    this.minimalWrite = false,
+    this.setupWarnedAt,
+    this.archivedAt,
+    this.activePass,
   });
 
   bool get isTrialing => state == 'trialing';
   bool get isLocked => state == 'locked';
 
+  /// Phase 4: post-trial activated org on the free cycle — the app stays
+  /// usable; the API gates per-flock mutations (PENDING_FLOCK,
+  /// FLOCK_NOT_PICKED) instead of locking the whole org.
+  bool get isFreeCycle => state == 'free_cycle';
+
+  /// Phase 4: minimal-write mode — only mortality, feed and water
+  /// records can be updated (402 MINIMAL_WRITE on other mutations).
+  bool get isMinimalWrite => state == 'minimal_write' || minimalWrite;
+
+  /// Phase 4: org has been archived (setup abandoned past the warning
+  /// window). Mutations return 402 ORG_ARCHIVED.
+  bool get isArchived => archivedAt != null || lifecycleState == 'archived';
+
   factory OrgAccess.fromJson(Map<String, dynamic> json) {
+    final passJson = json['activePass'];
     return OrgAccess(
       state: json['state']?.toString() ?? 'active',
       planCode: json['planCode']?.toString() ?? 'trial',
@@ -106,6 +181,18 @@ class OrgAccess {
           DateTime.tryParse(json['trialEndsAt']?.toString() ?? ''),
       daysLeftInTrial: (json['daysLeftInTrial'] as num?)?.toInt(),
       showAds: json['showAds'] == true,
+      lifecycleState: json['lifecycleState']?.toString(),
+      firstFlockActivatedAt: DateTime.tryParse(
+          json['firstFlockActivatedAt']?.toString() ?? ''),
+      freeCycleFlockId: json['freeCycleFlockId']?.toString(),
+      freeCyclePickCount: (json['freeCyclePickCount'] as num?)?.toInt(),
+      minimalWrite: json['minimalWrite'] == true,
+      setupWarnedAt:
+          DateTime.tryParse(json['setupWarnedAt']?.toString() ?? ''),
+      archivedAt: DateTime.tryParse(json['archivedAt']?.toString() ?? ''),
+      activePass: passJson is Map<String, dynamic>
+          ? OrgActivePass.fromJson(passJson)
+          : null,
     );
   }
 

@@ -20,6 +20,8 @@ import '../../models/vaccination_event.dart';
 import '../../models/water_record.dart';
 import '../../services/api_service.dart';
 import '../../services/auth_service.dart';
+import '../../services/billing_service.dart';
+import '../../services/billing_url.dart';
 import '../../services/broiler_service.dart';
 import '../../widgets/disease_insights_card.dart';
 import '../../widgets/flock_charts.dart';
@@ -123,6 +125,12 @@ class _FlockDetailScreenState extends State<FlockDetailScreen>
   List<PerformanceTarget> _breedTargets = [];
   List<ChickAddition> _chickAdditions = [];
 
+  /// Org access state (P4 + Phase 4 free-cycle) — drives the pending /
+  /// free-cycle / minimal-write notices and record-entry gating. Null
+  /// until loaded (or when the access endpoint is unreachable) — all
+  /// gates below fail open in that case.
+  OrgAccess? _access;
+
   // Bulk selection for records
   bool _recordSelectMode = false;
   String?
@@ -197,6 +205,8 @@ class _FlockDetailScreenState extends State<FlockDetailScreen>
       final orgFuture = BroilerService.getOrganization()
           .then((_) {})
           .catchError((_) {});
+      // Phase 4: org access state for free-cycle / minimal-write gating.
+      final accessFuture = _safeCall(BillingService.getAccess());
 
       final calendarFuture = ApiService.dio
           .get('/api/v1/broiler-flocks/${widget.flockId}/summary')
@@ -251,6 +261,7 @@ class _FlockDetailScreenState extends State<FlockDetailScreen>
 
       final flock = await flockFuture;
       await orgFuture;
+      final access = await accessFuture;
 
       // Fetch breed performance targets for growth chart — the only truly
       // sequential dependency (needs flock.breedId) — while everything else
@@ -292,6 +303,7 @@ class _FlockDetailScreenState extends State<FlockDetailScreen>
 
       setState(() {
         _flock = flock;
+        _access = access;
         _calendarDays = days;
         _growthRecords = growth;
         _growthAnalysis = analysis;
@@ -339,6 +351,135 @@ class _FlockDetailScreenState extends State<FlockDetailScreen>
   /// owner — record mutations are locked server-side (FLOCK_COMPLETED).
   bool get _completedLocked =>
       _flock?.status == 'completed' && !AuthService.isOwner;
+
+  // ── Phase 4 access-state gates (free cycle / minimal write / pending) ──
+
+  /// Welfare record types that stay writable in restricted modes —
+  /// non-picked free-cycle flocks and minimal-write orgs — matching the
+  /// server gates (402 FLOCK_NOT_PICKED / MINIMAL_WRITE): feed (2),
+  /// water (3), mortality (4) by legacy flat tab index.
+  static const Set<int> _welfareFlatIndexes = {2, 3, 4};
+
+  /// Pending flock: chicks ordered but not yet collected
+  /// (`chicksCollected == false`). The API returns 402 PENDING_FLOCK on
+  /// all record mutations until POST /:id/collect is called.
+  bool get _pendingFlock =>
+      _flock != null && _flock!.chicksCollected == false;
+
+  bool get _freeCycleOrg => _access?.state == 'free_cycle';
+
+  /// This flock is the org's picked Free Cycle flock.
+  bool get _isFreeCycleFlock =>
+      _freeCycleOrg &&
+      _access?.freeCycleFlockId != null &&
+      _access!.freeCycleFlockId == _flock?.id;
+
+  /// Collected flock in a free_cycle org that isn't the picked one —
+  /// non-welfare mutations return 402 FLOCK_NOT_PICKED.
+  bool get _nonPickedFreeCycleFlock =>
+      _freeCycleOrg &&
+      !_isFreeCycleFlock &&
+      _flock?.chicksCollected == true;
+
+  /// Minimal-write org (state 'minimal_write' or the minimalWrite flag):
+  /// only mortality, feed and water records can be updated.
+  bool get _minimalWriteOrg => _access?.isMinimalWrite == true;
+
+  /// True when "add record" is blocked for the given legacy flat tab
+  /// index by the org/flock access state (Phase 4). The API enforces the
+  /// same gates server-side; this is the UX layer on top.
+  bool _recordEntryBlocked(int flatIndex) {
+    if (_pendingFlock) return true;
+    if (_nonPickedFreeCycleFlock || _minimalWriteOrg) {
+      return !_welfareFlatIndexes.contains(flatIndex);
+    }
+    return false;
+  }
+
+  /// Slim notice strip shown above a tab body when the org/flock access
+  /// state restricts it (Phase 4). Returns an empty list when unrestricted.
+  List<Widget> _accessBanners(int flatIndex) {
+    final banners = <Widget>[];
+    if (_pendingFlock) {
+      banners.add(_noticeBanner(
+        icon: Icons.hourglass_top_rounded,
+        color: Colors.amber.shade800,
+        text: 'Pending flock — records are locked until the chicks are '
+            'marked as collected.',
+      ));
+    }
+    if (_minimalWriteOrg) {
+      final readOnly =
+          flatIndex != -1 && !_welfareFlatIndexes.contains(flatIndex);
+      banners.add(_noticeBanner(
+        icon: Icons.edit_note,
+        color: Colors.orange.shade800,
+        text: readOnly
+            ? 'Minimal write mode — this section is read-only. Only '
+                'mortality, feed and water records can be updated.'
+            : 'Minimal write mode — only mortality, feed and water '
+                'records can be updated.',
+      ));
+    } else if (_nonPickedFreeCycleFlock &&
+        flatIndex != -1 &&
+        !_welfareFlatIndexes.contains(flatIndex)) {
+      banners.add(_noticeBanner(
+        icon: Icons.lock_outline,
+        color: Colors.blueGrey.shade700,
+        text: 'Not selected for Free Cycle — this section is read-only. '
+            'Manage your Free Cycle flock on the web.',
+        action: _webFlockAction(),
+      ));
+    }
+    return banners;
+  }
+
+  /// "Manage on the web" affordance for free-cycle states — deep-links to
+  /// the web flock page (same convention as the billing deep-links).
+  /// In strict store mode it renders as plain text (no tappable link).
+  Widget? _webFlockAction() {
+    if (appStoreModeStrict) return null;
+    return TextButton(
+      onPressed: () => launchUrl(
+        Uri.parse('${ApiService.webBaseUrl}/broiler-flocks/${widget.flockId}'),
+        mode: LaunchMode.externalApplication,
+      ),
+      style: TextButton.styleFrom(
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        minimumSize: Size.zero,
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      ),
+      child: const Text('Manage on web',
+          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+    );
+  }
+
+  /// Slim full-width notice strip used by [_accessBanners].
+  Widget _noticeBanner({
+    required IconData icon,
+    required Color color,
+    required String text,
+    Widget? action,
+  }) {
+    return Container(
+      width: double.infinity,
+      color: color.withValues(alpha: 0.08),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      child: Row(
+        children: [
+          Icon(icon, size: 18, color: color),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              text,
+              style: TextStyle(fontSize: 12, color: color),
+            ),
+          ),
+          if (action != null) action,
+        ],
+      ),
+    );
+  }
 
   void _onFlockAction(String action) {
     switch (action) {
@@ -602,6 +743,7 @@ class _FlockDetailScreenState extends State<FlockDetailScreen>
 
   void _onAddRecord() {
     if (_flock == null) return;
+    if (_recordEntryBlocked(_currentFlatIndex)) return;
     final flock = _flock!;
     switch (_currentFlatIndex) {
       case 1:
@@ -655,6 +797,10 @@ class _FlockDetailScreenState extends State<FlockDetailScreen>
     final flatIndex = _currentFlatIndex;
     // -1 = no "add record" action for this section (Overview, Tasks, Calendar)
     if (flatIndex == -1) return null;
+    // Phase 4: pending flocks block all record entry; non-picked
+    // free-cycle flocks and minimal-write orgs keep only the welfare
+    // record types (feed/water/mortality) writable.
+    if (_recordEntryBlocked(flatIndex)) return null;
     if (flatIndex == 11) {
       if (!AuthService.canManageSales) return null;
     } else if (flatIndex == 12) {
@@ -980,12 +1126,27 @@ class _FlockDetailScreenState extends State<FlockDetailScreen>
     );
   }
 
+  /// Wraps a tab section body with any Phase 4 access-state notice
+  /// banners (pending flock / minimal write / non-picked free cycle)
+  /// above the content. Banners are per-tab: welfare record tabs stay
+  /// clean in restricted modes, gated tabs get the read-only notice.
+  Widget _buildTabBody(_TabDef tab) {
+    final banners = _accessBanners(tab.flatIndex);
+    if (banners.isEmpty) return tab.builder();
+    return Column(
+      children: [
+        for (final banner in banners) banner,
+        Expanded(child: tab.builder()),
+      ],
+    );
+  }
+
   /// Renders a single tab group. Groups with one section render it directly;
   /// groups with multiple sections show a horizontally-scrollable
   /// `SegmentedButton` sub-nav above an `IndexedStack` of the sections (all
   /// sections stay built/alive, matching the previous `TabBarView` behavior).
   Widget _buildGroupBody(_GroupDef group, int groupIndex) {
-    if (group.tabs.length == 1) return group.tabs.first.builder();
+    if (group.tabs.length == 1) return _buildTabBody(group.tabs.first);
 
     final selected = _subIndex[groupIndex];
     return Column(
@@ -1013,7 +1174,7 @@ class _FlockDetailScreenState extends State<FlockDetailScreen>
         Expanded(
           child: IndexedStack(
             index: selected,
-            children: [for (final tab in group.tabs) tab.builder()],
+            children: [for (final tab in group.tabs) _buildTabBody(tab)],
           ),
         ),
       ],
@@ -1036,6 +1197,19 @@ class _FlockDetailScreenState extends State<FlockDetailScreen>
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
+        // Phase 4 access-state cards (pending / free-cycle pick state).
+        if (_pendingFlock) ...[
+          _pendingFlockCard(),
+          const SizedBox(height: 12),
+        ],
+        if (_isFreeCycleFlock) ...[
+          _freeCycleBadge(),
+          const SizedBox(height: 12),
+        ],
+        if (_nonPickedFreeCycleFlock) ...[
+          _nonPickedFlockCard(),
+          const SizedBox(height: 12),
+        ],
         Card(
           child: Padding(
             padding: const EdgeInsets.all(16),
@@ -1218,6 +1392,191 @@ class _FlockDetailScreenState extends State<FlockDetailScreen>
       backgroundColor: color.withAlpha(25),
       visualDensity: VisualDensity.compact,
       padding: EdgeInsets.zero,
+    );
+  }
+
+  // ── Phase 4 access-state cards (overview tab) ────────────────────────
+
+  /// Pending flock (chicks not yet collected): explains the lock and
+  /// offers the single "Mark as collected" action (POST /:id/collect).
+  Widget _pendingFlockCard() {
+    final color = Colors.amber.shade800;
+    return Card(
+      color: color.withValues(alpha: 0.10),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: color.withValues(alpha: 0.4)),
+      ),
+      elevation: 0,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.hourglass_top_rounded, color: color, size: 20),
+                const SizedBox(width: 8),
+                const Expanded(
+                  child: Text('Pending flock',
+                      style: TextStyle(
+                          fontSize: 16, fontWeight: FontWeight.bold)),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'The chicks for this flock haven\'t been marked as collected '
+              'yet. Record keeping is locked until collection — mark them '
+              'as collected to start the flock and unlock records.',
+              style: Theme.of(context).textTheme.bodyMedium,
+            ),
+            const SizedBox(height: 12),
+            if (AuthService.canEdit)
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton.icon(
+                  style:
+                      FilledButton.styleFrom(backgroundColor: Colors.green),
+                  icon: const Icon(Icons.check_circle_outline),
+                  label: const Text('Mark as collected'),
+                  onPressed: _confirmCollect,
+                ),
+              )
+            else
+              Text('Ask an owner or manager to mark the chicks as collected.',
+                  style: Theme.of(context).textTheme.bodySmall),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Confirms then POSTs /broiler-flocks/:id/collect and reloads.
+  Future<void> _confirmCollect() async {
+    final flock = _flock;
+    if (flock == null) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Mark chicks as collected'),
+        content: Text(
+            'Confirm that the chicks for "${flock.name}" have been '
+            'collected? This starts the flock clock and unlocks record '
+            'keeping.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Mark as collected')),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      await BroilerService.collectFlock(widget.flockId);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Chicks marked as collected')));
+      _loadData();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Collect failed: $e')));
+    }
+  }
+
+  /// Badge shown on the overview of the org's picked Free Cycle flock.
+  Widget _freeCycleBadge() {
+    final color = Colors.green.shade700;
+    return Card(
+      color: color.withValues(alpha: 0.10),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: color.withValues(alpha: 0.4)),
+      ),
+      elevation: 0,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        child: Row(
+          children: [
+            Icon(Icons.card_giftcard, color: color, size: 20),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                'Free Cycle flock — this is the flock selected for your '
+                'free cycle.',
+                style: TextStyle(fontSize: 13, color: color),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Notice on collected flocks in a free_cycle org that aren't the
+  /// picked flock: non-welfare sections are read-only; picking happens
+  /// on the web (no mobile picker UI per the Phase 4 design).
+  Widget _nonPickedFlockCard() {
+    final color = Colors.blueGrey.shade700;
+    return Card(
+      color: color.withValues(alpha: 0.08),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: color.withValues(alpha: 0.4)),
+      ),
+      elevation: 0,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.lock_outline, color: color, size: 20),
+                const SizedBox(width: 8),
+                const Expanded(
+                  child: Text('Not selected for Free Cycle',
+                      style: TextStyle(
+                          fontSize: 16, fontWeight: FontWeight.bold)),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'Your Free Cycle covers one flock. Mortality, feed and '
+              'water records stay editable here for flock welfare; other '
+              'sections are read-only.',
+              style: Theme.of(context).textTheme.bodyMedium,
+            ),
+            const SizedBox(height: 8),
+            if (appStoreModeStrict)
+              Text('Manage your Free Cycle flock on the web',
+                  style: Theme.of(context).textTheme.bodySmall)
+            else
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  onPressed: () => launchUrl(
+                    Uri.parse(
+                        '${ApiService.webBaseUrl}/broiler-flocks/${widget.flockId}'),
+                    mode: LaunchMode.externalApplication,
+                  ),
+                  icon: const Icon(Icons.open_in_new, size: 16),
+                  label: const Text('Manage on the web'),
+                  style: TextButton.styleFrom(
+                    padding: EdgeInsets.zero,
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
     );
   }
 

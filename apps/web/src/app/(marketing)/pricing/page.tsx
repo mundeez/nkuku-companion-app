@@ -13,7 +13,10 @@ interface Plan {
   code: string;
   name: string;
   description: string;
-  pricing: { monthly: Record<string, number> };
+  pricing: {
+    monthly: Record<string, number>;
+    pass_7d?: Record<string, number>;
+  };
   limits: {
     maxActiveFlocks: number;
     maxUsers: number;
@@ -34,6 +37,8 @@ const PLAN_ICONS: Record<string, any> = {
 };
 
 // trial → basic → grower → business → enterprise
+// `free_cycle` is deliberately excluded — it isn't purchasable and is
+// described by the Free Cycle info section below instead.
 const PLAN_ORDER: Record<string, number> = {
   trial: 0,
   free: 0,
@@ -42,6 +47,8 @@ const PLAN_ORDER: Record<string, number> = {
   business: 3,
   enterprise: 4,
 };
+
+const HIDDEN_PLAN_CODES = new Set(["free_cycle"]);
 
 const FEATURE_NAMES: Record<string, string> = {
   financial_dashboard: "Financial dashboard",
@@ -64,9 +71,11 @@ export default function PricingPage() {
     getBillingPlans()
       .then((data) =>
         setPlans(
-          [...(data.plans as Plan[])].sort(
-            (a, b) => (PLAN_ORDER[a.code] ?? 99) - (PLAN_ORDER[b.code] ?? 99)
-          )
+          [...(data.plans as Plan[])]
+            .filter((p) => !HIDDEN_PLAN_CODES.has(p.code))
+            .sort(
+              (a, b) => (PLAN_ORDER[a.code] ?? 99) - (PLAN_ORDER[b.code] ?? 99)
+            )
         )
       )
       .finally(() => setLoading(false));
@@ -77,8 +86,10 @@ export default function PricingPage() {
       <div className="text-center mb-12">
         <h1 className="text-4xl font-bold mb-3">Simple, transparent pricing</h1>
         <p className="text-lg text-muted-foreground max-w-2xl mx-auto">
-          Start with a 14-day free trial at Business level. Pick a plan as your farm grows —
-          no hidden fees, cancel anytime.
+          Start free, activate your first flock to begin your 14-day trial. If
+          you don&apos;t pick a paid plan, keep going on our ad-supported Free
+          Cycle. Pick a plan as your farm grows — no hidden fees, cancel
+          anytime.
         </p>
       </div>
 
@@ -121,6 +132,17 @@ export default function PricingPage() {
                       price > 0 && <span className="text-sm text-muted-foreground ml-1">/ month</span>
                     )}
                   </div>
+                  {!isFreeTier && (plan.pricing.pass_7d?.ZMW ?? 0) > 0 && (
+                    <p className="text-xs text-muted-foreground -mt-2 mb-3">
+                      or K{(plan.pricing.pass_7d?.ZMW ?? 0).toLocaleString()} for 7 days
+                      {plan.pricing.pass_7d?.BWP
+                        ? ` · BWP ${plan.pricing.pass_7d.BWP.toLocaleString()}`
+                        : ""}
+                      {plan.pricing.pass_7d?.USD
+                        ? ` · USD ${plan.pricing.pass_7d.USD.toLocaleString()}`
+                        : ""}
+                    </p>
+                  )}
                   <ul className="space-y-2 text-sm mb-6">
                     <FeatureRow
                       included
@@ -160,6 +182,30 @@ export default function PricingPage() {
           })}
         </div>
       )}
+
+      {/* Free Cycle — non-purchasable fallback tier */}
+      <Card className="mt-10 border-dashed">
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-base">
+            <Sprout className="h-5 w-5" />
+            Free Cycle
+          </CardTitle>
+          <p className="text-sm text-muted-foreground">
+            Not a plan you buy — it&apos;s what you keep if you don&apos;t pick a
+            paid plan after your trial.
+          </p>
+        </CardHeader>
+        <CardContent>
+          <ul className="grid gap-2 text-sm sm:grid-cols-2">
+            <FeatureRow included text="One collected flock at a time" />
+            <FeatureRow included text="Welfare records only (mortality, feed, water)" />
+            <FeatureRow included text="Ad-supported — house ads keep it free" />
+            <FeatureRow included text="~14 weeks max, then minimal-write mode" />
+            <FeatureRow included text="7-day tier passes available to unlock a paid tier temporarily" />
+            <FeatureRow included text="Upgrade anytime — no data lost" />
+          </ul>
+        </CardContent>
+      </Card>
 
       <p className="text-center text-sm text-muted-foreground mt-10">
         Need multi-site management, white-label branding, or a custom SLA?{" "}

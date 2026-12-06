@@ -37,7 +37,8 @@ class LockedScreen extends StatelessWidget {
                 const SizedBox(height: 12),
                 Text(
                   'Your subscription is no longer active. Subscribe to a '
-                  'plan to keep using Nkuku — your data is safe.',
+                  'plan or a 7-day pass to keep using Nkuku — your data '
+                  'is safe.',
                   style: Theme.of(context).textTheme.bodyMedium,
                   textAlign: TextAlign.center,
                 ),
