@@ -1,5 +1,39 @@
 # Changelog
 
+## [1.67.0] — 2026-12-07
+
+### Track D — impersonation handoff, sync P0 fixes, console CSV; offline-sync phase 2; self-hosted Umami
+
+Three feature commits since v1.66.0 (`87fbed5`, `ff7dc31`, `54999a5`):
+
+**Track D — impersonation handoff, sync P0 fixes, console CSV (`87fbed5`)**
+
+- **Impersonation handoff** — one-time handoff token + `nkuku://` deep link
+  from staff admin into the tenant app; tenant app shows a banner while a
+  staff impersonation session is active.
+- **Admin-web access-review CSV** — new export button for access reviews.
+- **Staff onboarding runbook** documented.
+- **Mobile `chicksCollected` P0 fix** — field now maps to the `/collect`
+  endpoint correctly.
+
+**Self-hosted Umami analytics (`ff7dc31`, D-6)**
+
+- Self-hosted Umami deployed for the marketing site, live at
+  `analytics.deeztechnology.solutions` — marketing routes only.
+
+**Offline-sync hardening phase 2 (`54999a5`, D-2)**
+
+- **Sync P0 fixes** — retry logic, non-2xx error bodies surfaced, sync
+  queue survives logout.
+- **Idempotent creates** — client-generated UUIDs across 9 API modules;
+  safe retry of offline creates without duplicates.
+- **Temp→server ID remap** — pending offline records re-linked to real
+  server IDs after sync.
+- **Offline record reads** — local reads of recently-synced records.
+- **Sync status UI** in the mobile app.
+
+- **Version** — mobile pubspec bumped to `1.67.0+172`.
+
 ## [1.66.0] — 2026-12-07
 
 ### Billing — payment provider go-live prep (Track B)
