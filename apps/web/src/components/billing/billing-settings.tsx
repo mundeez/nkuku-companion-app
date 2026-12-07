@@ -12,7 +12,9 @@ import {
   cancelAddonApi,
   purchaseTierPass,
   getPassStatus,
+  verifyPayment,
   type PassPlanCode,
+  type MomoOperator,
 } from "@/lib/api/client";
 import { useOrgAccess } from "@/lib/api/hooks";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -118,7 +120,16 @@ export function BillingSettings() {
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [selectedCycle, setSelectedCycle] = useState<BillingCycle>("monthly");
   const [error, setError] = useState<string | null>(null);
+  const [momoOperator, setMomoOperator] = useState<MomoOperator>("mtn");
+  // Push-collection checkout (Lenco mobile money) has no redirect — the
+  // customer approves a phone prompt, then we poll verify-payment.
+  const [pendingPayment, setPendingPayment] = useState<{ txRef: string; message: string } | null>(null);
+  const [checkingPayment, setCheckingPayment] = useState(false);
   const passSectionRef = useRef<HTMLDivElement | null>(null);
+
+  const isZmw = access?.currency === "ZMW";
+  const priceCurrency =
+    access?.currency === "BWP" ? "BWP" : access?.currency === "USD" ? "USD" : "ZMW";
 
   useEffect(() => {
     loadData();
@@ -191,14 +202,43 @@ export function BillingSettings() {
     }
   }
 
+  function handleCheckoutResult(checkout: { paymentLink?: string; txRef: string; message?: string } | null) {
+    if (checkout?.paymentLink) {
+      window.location.href = checkout.paymentLink;
+      return true;
+    }
+    if (checkout?.message) {
+      setPendingPayment({ txRef: checkout.txRef, message: checkout.message });
+    }
+    return false;
+  }
+
+  async function handleCheckPayment() {
+    if (!pendingPayment) return;
+    setCheckingPayment(true);
+    try {
+      const result = await verifyPayment(pendingPayment.txRef);
+      if (result.success) {
+        setPendingPayment(null);
+        await loadData();
+      }
+    } catch {
+      // 400 with body.pending === true means still in flight — keep the panel.
+    } finally {
+      setCheckingPayment(false);
+    }
+  }
+
   async function handleSubscribe(planCode: string) {
     setActionLoading(planCode);
     setError(null);
+    setPendingPayment(null);
     try {
-      const result = await subscribeToPlan(planCode, selectedCycle);
-      if (result.checkout?.paymentLink) {
-        window.location.href = result.checkout.paymentLink;
-      } else {
+      const result = await subscribeToPlan(planCode, selectedCycle, {
+        momoOperator: isZmw ? momoOperator : undefined,
+        redirectUrl: `${window.location.origin}/billing/callback`,
+      });
+      if (!handleCheckoutResult(result.checkout)) {
         // Zero-priced plan — no checkout needed
         await loadData();
       }
@@ -213,14 +253,19 @@ export function BillingSettings() {
     setActionLoading(`pass-${planCode}`);
     setError(null);
     setPassMessage(null);
+    setPendingPayment(null);
     try {
       const result = await purchaseTierPass(
         planCode,
-        undefined,
+        isZmw ? momoOperator : undefined,
         `${window.location.origin}/billing/callback`
       );
       if (result.checkout?.paymentLink) {
         window.location.href = result.checkout.paymentLink;
+        return;
+      }
+      if (result.checkout?.message) {
+        setPendingPayment({ txRef: result.checkout.txRef, message: result.checkout.message });
         return;
       }
       // No checkout link (e.g. zero-priced or invoice-only flow) — refresh
@@ -380,7 +425,7 @@ export function BillingSettings() {
                 <div className="grid gap-4 sm:grid-cols-3">
                   {passPlans.map((plan) => {
                     const Icon = PLAN_ICONS[plan.code] || CreditCard;
-                    const price = plan.pricing.pass_7d?.ZMW ?? 0;
+                    const price = plan.pricing.pass_7d?.[priceCurrency] ?? 0;
                     return (
                       <div
                         key={plan.code}
@@ -391,7 +436,7 @@ export function BillingSettings() {
                           {plan.name}
                         </div>
                         <p className="mt-1 text-2xl font-bold">
-                          ZMW {price.toLocaleString()}
+                          {priceCurrency} {price.toLocaleString()}
                           <span className="text-sm font-normal text-muted-foreground">
                             {" "}
                             / 7 days
@@ -435,6 +480,55 @@ export function BillingSettings() {
         </div>
       )}
 
+      {/* Mobile-money operator — ZMW orgs pay via Lenco push collection */}
+      {isZmw && (
+        <div className="flex items-center gap-2">
+          <span className="text-sm font-medium text-muted-foreground">Mobile money:</span>
+          <div className="flex gap-1">
+            {(["mtn", "airtel", "zamtel"] as MomoOperator[]).map((op) => (
+              <Button
+                key={op}
+                variant={momoOperator === op ? "default" : "outline"}
+                size="sm"
+                onClick={() => setMomoOperator(op)}
+              >
+                {op === "mtn" ? "MTN" : op === "airtel" ? "Airtel" : "Zamtel"}
+              </Button>
+            ))}
+          </div>
+          <span className="text-xs text-muted-foreground">
+            Pay by mobile money — approve the prompt on your phone
+          </span>
+        </div>
+      )}
+
+      {/* Pending push payment — no redirect; customer approves on phone */}
+      {pendingPayment && (
+        <Card className="border-amber-500/50">
+          <CardContent className="pt-6">
+            <div className="flex items-start gap-3">
+              <Loader2 className="h-5 w-5 text-amber-600 mt-0.5 shrink-0" />
+              <div className="flex-1">
+                <p className="font-medium">Waiting for mobile-money approval</p>
+                <p className="text-sm text-muted-foreground mt-1">{pendingPayment.message}</p>
+                <p className="text-xs text-muted-foreground mt-1 font-mono">
+                  Ref: {pendingPayment.txRef}
+                </p>
+                <div className="flex gap-2 mt-3">
+                  <Button size="sm" onClick={handleCheckPayment} disabled={checkingPayment}>
+                    {checkingPayment ? <Loader2 className="h-4 w-4 animate-spin mr-1" /> : null}
+                    I've approved — check status
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={() => setPendingPayment(null)}>
+                    Dismiss
+                  </Button>
+                </div>
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
       {/* Billing Cycle Selector */}
       <div className="flex items-center gap-2">
         <span className="text-sm font-medium text-muted-foreground">Billing cycle:</span>
@@ -457,7 +551,7 @@ export function BillingSettings() {
           const Icon = PLAN_ICONS[plan.code] || CreditCard;
           const isCurrent = plan.code === currentPlanCode;
           const cyclePricing = plan.pricing[selectedCycle] ?? {};
-          const price = cyclePricing.ZMW ?? 0;
+          const price = cyclePricing[priceCurrency] ?? 0;
           const isZeroPriced = price === 0;
           const isTrial = plan.code === "trial" || plan.code === "free";
 
@@ -487,7 +581,7 @@ export function BillingSettings() {
                       ? "Free"
                       : plan.code === "enterprise" && isZeroPriced
                       ? "Custom"
-                      : `ZMW ${price.toLocaleString()}`}
+                      : `${priceCurrency} ${price.toLocaleString()}`}
                   </span>
                   {isTrial ? (
                     <span className="text-sm text-muted-foreground ml-1">14-day trial</span>

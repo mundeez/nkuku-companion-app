@@ -68,30 +68,46 @@ readiness plan §2 — Lenco as primary for ZMW mobile money, DPO Pay for
 cards/Botswana, Flutterwave retained as fallback adapter. P-4 shipped the
 provider abstraction; this track adds the concrete adapters.
 
-### B-1 — Provider adapter interface audit (small)
-- Review `apps/api/src/core/billing/` provider abstraction; confirm
-  webhook verification, refund/void, subscription lifecycle mapping are
-  provider-agnostic.
+**Status (v1.66.0):** adapters + routing shipped in P-4 (`1d94761`);
+this pass closed the remaining wiring gaps — compose env forwarding for
+`LENCO_*`/`DPO_*` (was silently mock in Docker), `tx_ref` on provider
+redirect URLs (DPO callback), pending-status guard in
+`processPaymentEvent` (push payments no longer flip subs to `past_due`),
+web momo-operator picker + pending-approval panel + currency-aware
+pricing. **Remaining:** real `LENCO_SECRET_KEY` / `DPO_COMPANY_TOKEN`
+credentials in `.env`, then the B-2/B-3/B-4 pilot transactions.
 
-### B-2 — Lenco adapter (medium)
-- API integration: payment initiation (mobile money prompt), webhook or
-  polling verification, signature validation.
-- ZMW pricing matrix wiring; plan-price → Lenco amount mapping.
-- Sandbox → production credential flow; secrets via env only.
+### B-1 — Provider adapter interface audit (small) — DONE
+- `PaymentProvider` interface in `core/billing/providers/types.ts`;
+  registry + `providerForCurrency` in `providers/index.ts` (ZMW→lenco,
+  BWP→dpo, else flutterwave; unconfigured providers fall back).
+- No refund/void method on the interface — refunds are webhook-event
+  driven (pass entitlements only; subscription-invoice refunds unhandled).
 
-### B-3 — DPO Pay adapter (medium)
-- Card + BWP coverage; checkout redirect/tokenization flow.
-- Webhook IP allowlist + hash verification per DPO docs.
+### B-2 — Lenco adapter (medium) — CODE DONE, needs credentials
+- `providers/lenco.ts`: `POST /collections/mobile-money` push collection,
+  `GET /collections/status/:ref` verify; `verifyWebhookSignature` →
+  `'requery'` (webhook = hint, status endpoint = proof).
+- Web: ZMW orgs get an MTN/Airtel/Zamtel picker; checkout without a
+  paymentLink shows the approve-on-phone panel + "check status" polling.
+- **Needs:** `LENCO_SECRET_KEY` (+ optional `LENCO_BASE_URL`) in `.env`,
+  and `user.phone` on the purchasing account (route uses profile phone;
+  missing phone → Flutterwave fallback).
 
-### B-4 — Cutover & safety (small/medium)
-- Provider selection per currency/country (config, not code forks).
-- Dual-run period: Flutterwave stays live until Lenco/DPO pass a
-  real-money pilot transaction.
-- Dunning cron already handles failed renewals — verify it works per
-  provider failure semantics.
+### B-3 — DPO Pay adapter (medium) — CODE DONE, needs credentials
+- `providers/dpo.ts`: XML `createToken`/`verifyToken` against
+  `secure.3gdirectpay.com/API/v6/`; hosted `payv2.php` redirect;
+  BackURL callbacks requery via verifyToken.
+- **Needs:** `DPO_COMPANY_TOKEN` (+ `DPO_SERVICE_TYPE`, optional
+  `DPO_BASE_URL`/`DPO_BACK_URL`) in `.env`.
 
-**Exit criteria:** pilot tenant pays via Lenco (ZMW) and DPO (card/BWP);
-Flutterwave fallback verified; docs updated.
+### B-4 — Cutover & safety (small/medium) — PARTIAL
+- Provider selection per org currency is config-driven (env keys),
+  Flutterwave fallback verified by `providers.test.ts`.
+- Dunning cron already issues per-currency provider checkout links.
+- **Remaining:** dual-run real-money pilot (Lenco ZMW + DPO card/BWP),
+  then optionally a provider-aware webhook route for Lenco/DPO push
+  events (today they verify via redirect/`verify-payment` requery only).
 
 ---
 

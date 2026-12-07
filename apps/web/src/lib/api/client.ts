@@ -541,14 +541,23 @@ export async function getSubscription() {
   }>("/api/v1/billing/subscription");
 }
 
-export async function subscribeToPlan(planCode: string, billingCycle: string = "monthly") {
+export async function subscribeToPlan(
+  planCode: string,
+  billingCycle: string = "monthly",
+  opts?: { momoOperator?: MomoOperator; redirectUrl?: string }
+) {
   return apiFetch<{
     subscription: any;
     invoice: any;
     checkout: { success: boolean; paymentLink?: string; txRef: string; message?: string } | null;
   }>("/api/v1/billing/subscribe", {
     method: "POST",
-    body: JSON.stringify({ planCode, billingCycle }),
+    body: JSON.stringify({
+      planCode,
+      billingCycle,
+      momoOperator: opts?.momoOperator,
+      redirectUrl: opts?.redirectUrl,
+    }),
   });
 }
 
@@ -623,6 +632,7 @@ export type OrgAccess = {
   trialEndsAt: string | null;
   daysLeftInTrial: number | null;
   showAds: boolean;
+  currency?: string;
 };
 
 /**

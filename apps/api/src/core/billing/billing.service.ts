@@ -23,6 +23,18 @@ const TRIAL_DAYS = 14;
 const GRACE_PERIOD_DAYS = 7; // past_due → suspended after 7 days
 const INVOICE_DUE_DAYS = 3; // invoice due 3 days after generation
 
+// Provider verification statuses that mean "still in flight" rather than
+// failed — async push payments (Lenco 'pay-offline', Flutterwave 'pending')
+// must not trigger the past_due flip or terminal-failure staff alert.
+const PENDING_PAYMENT_STATUSES = new Set([
+  'pending',
+  'pay-offline',
+  'processing',
+  'requires_action',
+  'pending_3ds',
+  'incomplete',
+]);
+
 export interface SubscriptionInfo {
   planCode: string;
   planName: string;
@@ -304,7 +316,7 @@ export async function subscribeToPlan(prisma: PrismaClient, params: {
     customerName,
     customerPhone,
     momoOperator,
-    redirectUrl: `${redirectUrl}?invoice_id=${invoice.id}`,
+    redirectUrl: `${redirectUrl}?invoice_id=${invoice.id}&tx_ref=${txRef}`,
     meta: {
       invoice_id: invoice.id,
       organization_id: organizationId,
@@ -432,7 +444,7 @@ export async function purchaseTierPass(prisma: PrismaClient, params: {
     customerName,
     customerPhone,
     momoOperator,
-    redirectUrl: `${redirectUrl}?invoice_id=${invoice.id}`,
+    redirectUrl: `${redirectUrl}?invoice_id=${invoice.id}&tx_ref=${txRef}`,
     meta: {
       invoice_id: invoice.id,
       organization_id: organizationId,
@@ -510,7 +522,7 @@ export async function processPaymentEvent(prisma: PrismaClient, params: {
   rawPayload?: any;
   organizationId?: string; // when provided, verifies the invoice belongs to this org
   eventType?: string; // webhook event name — refund/chargeback events revoke pass entitlements
-}): Promise<{ success: boolean; invoice?: any; message: string }> {
+}): Promise<{ success: boolean; invoice?: any; message: string; pending?: boolean }> {
   const { txRef, txnId, rawPayload, organizationId, eventType } = params;
 
   // Find the invoice by providerRef
@@ -622,6 +634,13 @@ export async function processPaymentEvent(prisma: PrismaClient, params: {
       rawPayload: rawPayload || null,
     },
   });
+
+  // Async providers (Lenco push collections) report intermediate states.
+  // A pending verification must NOT flip the subscription to past_due or
+  // page staff — the customer may simply not have approved the prompt yet.
+  if (!verification.success && PENDING_PAYMENT_STATUSES.has(verification.status)) {
+    return { success: false, invoice, pending: true, message: verification.message || 'Payment is still pending' };
+  }
 
   if (verification.success) {
     // Verify the payment amount matches the invoice amount (unless mock mode, where amount is 0)
@@ -1106,7 +1125,7 @@ export async function runDailyBillingCron(prisma: PrismaClient): Promise<{
         customerEmail: contact.email,
         customerName: contact.name,
         customerPhone: contact.phone,
-        redirectUrl: `${process.env.WEB_BASE_URL || 'http://localhost:30000'}/billing/callback?invoice_id=${invoice.id}`,
+        redirectUrl: `${process.env.WEB_BASE_URL || 'http://localhost:30000'}/billing/callback?invoice_id=${invoice.id}&tx_ref=${txRef}`,
         meta: { invoice_id: invoice.id, organization_id: org.id, plan_code: sub.planCode, billing_cycle: sub.billingCycle },
       });
       if (checkout.success && checkout.paymentLink) {

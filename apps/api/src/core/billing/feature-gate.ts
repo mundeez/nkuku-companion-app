@@ -222,6 +222,7 @@ export async function getOrgLifecycleInfo(prisma: PrismaClient, organizationId: 
         freeCyclePickCount: true,
         setupWarnedAt: true,
         archivedAt: true,
+        currency: true,
       },
     }),
     getOrCreateSubscription(prisma, organizationId),
@@ -269,6 +270,7 @@ export async function getOrgLifecycleInfo(prisma: PrismaClient, organizationId: 
     minimalWrite,
     setupWarnedAt: org?.setupWarnedAt?.toISOString() ?? null,
     archivedAt: org?.archivedAt?.toISOString() ?? null,
+    currency: org?.currency ?? 'ZMW',
     activePass: pass
       ? {
           planCode: pass.planCode,
