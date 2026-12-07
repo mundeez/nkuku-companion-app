@@ -287,11 +287,43 @@ The directives already include `X-Forwarded-Proto` so the backend correctly dete
   (single raw token). Use `Authorization: Bearer <token>` against `https://api.godaddy.com/v1/domains/deeztechnology.solutions/records`
   — the legacy `sso-key` header style returns 401 for PAT tokens. Add records with
   `PATCH .../records` and a JSON array body.
-- `ntfy.deeztechnology.solutions` is ISPConfig site id 16 (proxies to `127.0.0.1:30085`), Let's Encrypt enabled.
+- `*.deeztechnology.solutions` web vhosts are NOT ISPConfig-managed — they are manual files in
+  `/etc/nginx/conf.d/` (`nkuku-deez.conf`, `admin-nkuku.conf`, `ntfy-deez.conf`,
+  `analytics-deez.conf`) served by the HOST nginx on 80/443 (the docker `shared-nginx` only
+  serves other ports). SSL certs come from host certbot with the `dns-godaddy` plugin
+  (`/etc/letsencrypt/secrets/godaddy.ini`), e.g.
+  `sudo certbot certonly --authenticator dns-godaddy --dns-godaddy-credentials /etc/letsencrypt/secrets/godaddy.ini --dns-godaddy-propagation-seconds 60 -d <domain> --key-type ecdsa`.
+  (ISPConfig site id 16 is `ntfy.zeendeefood.solutions` — a different domain.)
 - ISPConfig remote API helper: `php ~/.godaddy_devin/ispc-api.php <function> '<json>'`
   (e.g. `sites_web_domain_get '{"primary_id":16}'`, `sites_web_domain_update '{"client_id":0,"primary_id":16,"params":{...}}'`).
+  It only sees client1 (zeendeefood) sites; `sites_web_domain_get '{"primary_id":-1}'` lists them.
   ISPConfig's cron applies changes within ~60 s; LE certs land in `/var/www/clients/client1/web<N>/ssl/`.
 - Release APKs are archived outside the repo in `~/DevWorkz/nkuku-releases/`.
+
+### Umami analytics (self-hosted, deployed 2026-12-07)
+
+Marketing-site page analytics at **https://analytics.deeztechnology.solutions**.
+
+- Container: `umami` service in `docker-compose.prod.yml` — image
+  `docker.umami.is/umami-software/umami:postgresql-v2.16` (ghcr.io pull is denied on this
+  host; use `docker.umami.is`, the registry upstream docs now point to). Bound to
+  `127.0.0.1:${UMAMI_HOST_PORT:-30086}`; DB is a dedicated `umami` database on
+  `shared-postgres` (network `shared-net`, reached as host `shared-postgres:5432`).
+- Secrets live in `.env`: `UMAMI_DATABASE_URL`, `UMAMI_APP_SECRET`,
+  `NEXT_PUBLIC_UMAMI_SRC`, `NEXT_PUBLIC_UMAMI_WEBSITE_ID` (site UUID
+  `e3db870e-af38-4da9-b798-243bbfef2d9d` for https://nkuku.deeztechnology.solutions).
+  `UMAMI_ADMIN_USERNAME`/`UMAMI_ADMIN_PASSWORD` record the dashboard login —
+  upstream v2 does NOT read them; the seed account is `admin` and its password was
+  changed manually (bcrypt hash updated in the `user` table) because no supported
+  env/API path existed.
+- The tracker script is rendered by `apps/web/src/app/(marketing)/layout.tsx`
+  (marketing routes only — deliberately NOT the root layout, so app pages like
+  /dashboard are not tracked). `NEXT_PUBLIC_UMAMI_*` are build-time inlined: after
+  changing them run `docker compose -f docker-compose.prod.yml up -d --build web`.
+- Dashboard login: https://analytics.deeztechnology.solutions (admin + password in `.env`).
+- Host nginx vhost: `/etc/nginx/conf.d/analytics-deez.conf`; cert:
+  `/etc/letsencrypt/live/analytics.deeztechnology.solutions/` (auto-renews via certbot
+  dns-godaddy). GoDaddy A record `analytics` → 159.69.31.58 (600s TTL).
 
 ## Platform Console (staff super-admin, P1–P7)
 

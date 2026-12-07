@@ -1,4 +1,5 @@
 import Link from "next/link";
+import Script from "next/script";
 
 const NAV_LINKS = [
   { href: "/#features", label: "Features" },
@@ -80,6 +81,15 @@ export default function MarketingLayout({
           </nav>
         </div>
       </footer>
+      {/* Umami analytics — marketing routes only (not the app). Loaded only
+          when both NEXT_PUBLIC_* vars are set at build time. */}
+      {process.env.NEXT_PUBLIC_UMAMI_SRC && process.env.NEXT_PUBLIC_UMAMI_WEBSITE_ID && (
+        <Script
+          src={process.env.NEXT_PUBLIC_UMAMI_SRC}
+          data-website-id={process.env.NEXT_PUBLIC_UMAMI_WEBSITE_ID}
+          strategy="afterInteractive"
+        />
+      )}
     </div>
   );
 }

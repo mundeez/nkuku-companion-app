@@ -119,6 +119,9 @@ services:
         # Inlined into the client bundle at build time. Set to "false"
         # for white-label/self-hosted deployments ("/" → /login).
         NEXT_PUBLIC_MARKETING_ENABLED: ${NEXT_PUBLIC_MARKETING_ENABLED:-true}
+        # Umami analytics — inlined at build time. Empty = script not loaded.
+        NEXT_PUBLIC_UMAMI_SRC: ${NEXT_PUBLIC_UMAMI_SRC:-}
+        NEXT_PUBLIC_UMAMI_WEBSITE_ID: ${NEXT_PUBLIC_UMAMI_WEBSITE_ID:-}
     environment:
       NODE_ENV: production
       # Empty = same-origin API calls (nginx routes /api to backend)
@@ -182,6 +185,31 @@ services:
     networks:
       - nkuku_public
     restart: unless-stopped
+
+  # ─── Umami analytics (marketing site) ────────────────────
+  # Self-hosted, privacy-friendly page analytics. DB lives on shared-postgres
+  # (shared-net); app itself is proxied by ISPConfig at
+  # analytics.deeztechnology.solutions → 127.0.0.1:30086.
+  umami:
+    image: docker.umami.is/umami-software/umami:postgresql-v2.16
+    environment:
+      DATABASE_URL: ${UMAMI_DATABASE_URL}
+      APP_SECRET: ${UMAMI_APP_SECRET}
+      # Upstream v2 seeds a default admin/umami on first boot — change the
+      # password immediately after first login (dashboard or /api/users).
+      DISABLE_TELEMETRY: "1"
+    # Bind to localhost only — ISPConfig nginx proxies in from the outside
+    ports:
+      - "127.0.0.1:${UMAMI_HOST_PORT:-30086}:3000"
+    networks:
+      - shared-net
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/heartbeat || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
 
   # ─── S3 / MinIO-compatible (self-contained deployments only) ──
   # Prod currently uses the shared pom-minio host (S3_ENDPOINT env). For a
