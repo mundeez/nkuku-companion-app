@@ -1,5 +1,39 @@
 # Changelog
 
+## [1.66.0] — 2026-12-07
+
+### Billing — payment provider go-live prep (Track B)
+
+Track B of the billing roadmap — wires the Lenco/DPO payment providers
+whose adapters shipped in P-4 but were unreachable in Docker and unsafe
+for async push payments.
+
+- **Compose env forwarding** — `LENCO_*`/`DPO_*` vars now forwarded in
+  `docker-compose.yml` and `docker-compose.prod.yml`; adapters were
+  silently in mock mode inside containers. `.env.example` gains the
+  missing `*_BASE_URL` overrides.
+- **Pending-status guard** — `processPaymentEvent` no longer flips
+  trialing subscriptions to `past_due` or pages staff for async pending
+  verification statuses (pay-offline, pending, processing, …); the
+  PaymentEvent is still recorded for audit.
+- **tx_ref on provider redirects** — hosted checkout redirect URLs
+  (DPO BackURL/RedirectURL) now carry `tx_ref`, so callbacks land on
+  `/billing/callback` with a verifiable reference.
+- **Org currency in access payloads** — `/organizations/me/access` and
+  `/billing/subscription` expose the org currency.
+- **Web billing UX** — ZMW orgs get an MTN/Airtel/Zamtel mobile-money
+  operator picker; checkouts without a `paymentLink` (Lenco push) show an
+  approve-on-phone panel with a check-status action; plan/pass prices
+  render in org currency.
+- **Tests** — `payment-pending.test.ts` covers the pending guard
+  (2 tests).
+
+Providers remain in mock mode until real `LENCO_SECRET_KEY` /
+`DPO_COMPANY_TOKEN` are set in `.env`; pilot transactions remain the
+Track B-4 exit.
+
+- **Version** — mobile pubspec bumped to `1.66.0+171`.
+
 ## [1.65.0] — 2026-12-06
 
 ### Free-cycle monetization — Phase 5: rollout
