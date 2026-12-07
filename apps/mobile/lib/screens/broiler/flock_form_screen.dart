@@ -5,6 +5,7 @@ import '../../models/flock.dart';
 import '../../models/supplier.dart';
 import '../../services/auth_service.dart';
 import '../../services/broiler_service.dart';
+import '../../services/offline_repository.dart';
 
 class FlockFormScreen extends StatefulWidget {
   final BroilerFlock? flock;
@@ -194,11 +195,16 @@ class _FlockFormScreenState extends State<FlockFormScreen> {
 
       // chicksCollected is a dedicated transition — the form's "chicks
       // collected" checkbox maps to POST /:id/collect after the flock
-      // exists. Skipped for offline pending_* ids (collect needs the
-      // server id; user can collect from the detail screen later).
+      // exists. Skipped while the flock create is still queued offline
+      // (collect needs the server to know the flock; the client id becomes
+      // the server id on sync, so the user can collect from the detail
+      // screen afterwards).
+      final flockCreatePending = widget.flock == null &&
+          await OfflineRepository.instance
+              .hasPendingSyncFor('flock', saved.id, operation: 'create');
       if (_chicksCollected &&
           saved.chicksCollected != true &&
-          !saved.id.startsWith('pending_')) {
+          !flockCreatePending) {
         saved = await BroilerService.collectFlock(
           saved.id,
           collectionDate: _collectionDate?.toIso8601String().split('T').first,

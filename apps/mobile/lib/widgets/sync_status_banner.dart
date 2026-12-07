@@ -1,13 +1,17 @@
 import 'package:flutter/material.dart';
 import '../services/connectivity_service.dart';
+import '../services/offline_repository.dart';
 import '../services/sync_service.dart';
 
 /// A compact banner showing sync status:
 /// - Offline indicator when no connectivity
-/// - Pending sync count when there are queued mutations
+/// - Pending sync count when there are queued mutations (live, via
+///   [pendingSyncQueueCount])
 /// - "Syncing..." when actively processing the queue
+/// - Last successful sync time
+/// - "Sync now" affordance when online with a non-empty queue
 ///
-/// Designed to sit at the top of screens or in a bottom nav bar.
+/// Mounted once in the app shell (BottomNavShell) so every tab gets it.
 class SyncStatusBanner extends StatefulWidget {
   const SyncStatusBanner({super.key});
 
@@ -17,7 +21,6 @@ class SyncStatusBanner extends StatefulWidget {
 
 class _SyncStatusBannerState extends State<SyncStatusBanner> {
   bool _isOnline = true;
-  int _pendingCount = 0;
   bool _isSyncing = false;
   DateTime? _lastSyncAt;
 
@@ -25,24 +28,28 @@ class _SyncStatusBannerState extends State<SyncStatusBanner> {
   void initState() {
     super.initState();
     _isOnline = ConnectivityService.instance.isOnline;
-    _pendingCount = SyncService.instance.pendingCount;
-    _isSyncing = SyncService.instance.isSyncing;
+    _isSyncing = SyncService.instance.syncInProgress.value;
     _lastSyncAt = SyncService.instance.lastSyncAt;
     ConnectivityService.instance.addListener(_onChanged);
+    SyncService.instance.syncInProgress.addListener(_onSyncingChanged);
   }
 
   @override
   void dispose() {
     ConnectivityService.instance.removeListener(_onChanged);
+    SyncService.instance.syncInProgress.removeListener(_onSyncingChanged);
     super.dispose();
+  }
+
+  void _onSyncingChanged() {
+    if (mounted) setState(() => _isSyncing = SyncService.instance.syncInProgress.value);
   }
 
   void _onChanged() {
     if (mounted) {
       setState(() {
         _isOnline = ConnectivityService.instance.isOnline;
-        _pendingCount = SyncService.instance.pendingCount;
-        _isSyncing = SyncService.instance.isSyncing;
+        _isSyncing = SyncService.instance.syncInProgress.value;
         _lastSyncAt = SyncService.instance.lastSyncAt;
       });
     }
@@ -59,11 +66,19 @@ class _SyncStatusBannerState extends State<SyncStatusBanner> {
 
   @override
   Widget build(BuildContext context) {
-    // Show nothing when online, no pending, and not syncing
-    if (_isOnline && _pendingCount == 0 && !_isSyncing) {
-      return const SizedBox.shrink();
-    }
+    return ValueListenableBuilder<int>(
+      valueListenable: pendingSyncQueueCount,
+      builder: (context, pendingCount, _) {
+        // Show nothing when online, no pending, and not syncing
+        if (_isOnline && pendingCount == 0 && !_isSyncing) {
+          return const SizedBox.shrink();
+        }
+        return _buildBanner(context, pendingCount);
+      },
+    );
+  }
 
+  Widget _buildBanner(BuildContext context, int pendingCount) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
 
@@ -77,12 +92,14 @@ class _SyncStatusBannerState extends State<SyncStatusBanner> {
           children: [
             Icon(Icons.cloud_off, size: 16, color: colorScheme.onErrorContainer),
             const SizedBox(width: 8),
-            Text(
-              _pendingCount > 0
-                  ? 'Offline — $_pendingCount pending change${_pendingCount == 1 ? '' : 's'}'
-                  : 'Offline — changes will sync when reconnected',
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: colorScheme.onErrorContainer,
+            Expanded(
+              child: Text(
+                pendingCount > 0
+                    ? 'Offline — $pendingCount pending change${pendingCount == 1 ? '' : 's'}'
+                    : 'Offline — changes will sync when reconnected',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: colorScheme.onErrorContainer,
+                ),
               ),
             ),
           ],
@@ -93,10 +110,9 @@ class _SyncStatusBannerState extends State<SyncStatusBanner> {
     // Online with pending syncs
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
       color: colorScheme.tertiaryContainer,
       child: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
         children: [
           if (_isSyncing)
             const SizedBox(
@@ -107,24 +123,34 @@ class _SyncStatusBannerState extends State<SyncStatusBanner> {
           else
             Icon(Icons.sync, size: 16, color: colorScheme.onTertiaryContainer),
           const SizedBox(width: 8),
-          Text(
-            _isSyncing
-                ? 'Syncing $_pendingCount change${_pendingCount == 1 ? '' : 's'}...'
-                : '$_pendingCount change${_pendingCount == 1 ? '' : 's'} queued',
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: colorScheme.onTertiaryContainer,
+          Expanded(
+            child: Text(
+              _isSyncing
+                  ? 'Syncing $pendingCount change${pendingCount == 1 ? '' : 's'}...'
+                  : '$pendingCount change${pendingCount == 1 ? '' : 's'} queued'
+                      '${_lastSyncAt != null ? ' · last synced ${_formatLastSync(_lastSyncAt)}' : ''}',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: colorScheme.onTertiaryContainer,
+              ),
+              overflow: TextOverflow.ellipsis,
             ),
           ),
-          if (_lastSyncAt != null && !_isSyncing) ...[
-            const SizedBox(width: 8),
-            Text(
-              '· last synced ${_formatLastSync(_lastSyncAt)}',
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: colorScheme.onTertiaryContainer.withValues(alpha: 0.7),
-                fontSize: 11,
+          if (!_isSyncing && pendingCount > 0)
+            TextButton(
+              onPressed: () => SyncService.instance.syncNow(),
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                minimumSize: Size.zero,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              child: Text(
+                'Sync now',
+                style: theme.textTheme.labelSmall?.copyWith(
+                  color: colorScheme.onTertiaryContainer,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
             ),
-          ],
         ],
       ),
     );
@@ -132,13 +158,15 @@ class _SyncStatusBannerState extends State<SyncStatusBanner> {
 }
 
 /// A small badge for the bottom nav bar showing pending sync count.
+/// Listens to [pendingSyncQueueCount] so it stays live as the queue
+/// changes (enqueue, sync completion, manual retry/clear).
 class SyncBadge extends StatelessWidget {
   const SyncBadge({super.key});
 
   @override
   Widget build(BuildContext context) {
     return ValueListenableBuilder<int>(
-      valueListenable: _SyncPendingNotifier.instance,
+      valueListenable: pendingSyncQueueCount,
       builder: (context, count, _) {
         if (count == 0) return const SizedBox.shrink();
         return Container(
@@ -164,15 +192,5 @@ class SyncBadge extends StatelessWidget {
         );
       },
     );
-  }
-}
-
-/// Simple ValueNotifier for sync pending count, updated by SyncService.
-class _SyncPendingNotifier extends ValueNotifier<int> {
-  static final _SyncPendingNotifier instance = _SyncPendingNotifier._();
-  _SyncPendingNotifier._() : super(0);
-
-  void update(int count) {
-    value = count;
   }
 }

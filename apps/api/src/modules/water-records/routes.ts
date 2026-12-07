@@ -4,8 +4,10 @@ import { authenticate, requireRole } from '../auth/routes.js';
 import { getOrganizationId } from '../../core/tenancy/scope.js';
 import { bulkRateLimit } from '../../core/security/rate-limiter.js';
 import { checkFlockWritable, assertFlockWritable, evaluateFlockWrite } from '../broiler-flocks/check-flock-locked.js';
+import { clientSuppliedIdSchema } from '../../core/idempotency.js';
 
 const WaterRecordCreateSchema = z.object({
+  id: clientSuppliedIdSchema,
   flockId: z.string().uuid(),
   recordDate: z.string().datetime().or(z.string().regex(/^\d{4}-\d{2}-\d{2}$/)),
   quantityLiters: z.number().positive(),
@@ -84,6 +86,16 @@ export async function buildWaterRecordModule(app: FastifyInstance) {
     });
     if (!flock) return { error: 'NOT_FOUND' };
 
+    // Idempotent create: a replayed offline-sync create carries the same
+    // client-supplied id — return the existing row instead of duplicating
+    // it (and its auto-generated financial record).
+    if (data.id) {
+      const existing = await prisma.waterRecord.findFirst({
+        where: { id: data.id, flock: { organizationId } },
+      });
+      if (existing) return existing;
+    }
+
     const record = await prisma.waterRecord.create({
       data: {
         ...data,
@@ -115,7 +127,7 @@ export async function buildWaterRecordModule(app: FastifyInstance) {
 
   app.patch('/:id', { preHandler: [authenticate, requireRole('owner', 'manager')] }, async (request, reply) => {
     const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
-    const data = WaterRecordCreateSchema.partial().omit({ flockId: true }).parse(request.body);
+    const data = WaterRecordCreateSchema.partial().omit({ flockId: true, id: true }).parse(request.body);
     const _authUser = (request as any).authUser;
     const organizationId = getOrganizationId(request);
 

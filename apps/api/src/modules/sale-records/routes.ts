@@ -7,11 +7,13 @@ import { AuditService } from '../../core/finance/audit.service.js';
 import { checkFlockWritable, assertFlockWritable } from '../broiler-flocks/check-flock-locked.js';
 import { JournalEngine } from '../../core/double-entry/journal.engine.js';
 import { AutoPostService } from '../../core/double-entry/auto-post.service.js';
+import { clientSuppliedIdSchema } from '../../core/idempotency.js';
 
 const PAYMENT_METHODS = ['cash', 'mobile_money_airtel', 'mobile_money_mtn', 'mobile_money_zamtel', 'bank_transfer', 'other'] as const;
 const PaymentMethodSchema = z.enum(PAYMENT_METHODS);
 
 const SaleRecordCreateSchema = z.object({
+  id: clientSuppliedIdSchema,
   flockId: z.string().uuid(),
   saleDate: z.string().datetime().or(z.string().regex(/^\d{4}-\d{2}-\d{2}$/)),
   customerName: z.string().max(200).nullish(),
@@ -26,7 +28,7 @@ const SaleRecordCreateSchema = z.object({
   notes: z.string().nullish(),
 });
 
-const SaleRecordUpdateSchema = SaleRecordCreateSchema.partial().omit({ flockId: true });
+const SaleRecordUpdateSchema = SaleRecordCreateSchema.partial().omit({ flockId: true, id: true });
 
 const PaymentCreateSchema = z.object({
   amountZmw: z.number().positive(),
@@ -747,6 +749,17 @@ export async function buildSaleRecordModule(app: FastifyInstance) {
       where: { id: flockId, organizationId },
     });
     if (!flock) return reply.status(404).send({ error: 'NOT_FOUND' });
+
+    // Idempotent create: a replayed offline-sync create carries the same
+    // client-supplied id — return the existing row instead of duplicating
+    // it (which would double-create the linked FinancialRecord, sale
+    // payment, journal entry and flock count decrement).
+    if (data.id) {
+      const existing = await prisma.saleRecord.findFirst({
+        where: { id: data.id, organizationId },
+      });
+      if (existing) return serializeSaleRecord(existing);
+    }
 
     // Validate payment rules
     const validationError = validatePaymentRules(data);

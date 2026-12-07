@@ -4,8 +4,10 @@ import { authenticate, requireRole } from '../auth/routes.js';
 import { getOrganizationId } from '../../core/tenancy/scope.js';
 import { bulkRateLimit } from '../../core/security/rate-limiter.js';
 import { checkFlockWritable, assertFlockWritable, evaluateFlockWrite } from '../broiler-flocks/check-flock-locked.js';
+import { clientSuppliedIdSchema } from '../../core/idempotency.js';
 
 const GrowthRecordCreateSchema = z.object({
+  id: clientSuppliedIdSchema,
   flockId: z.string().uuid(),
   recordDate: z.string().datetime().or(z.string().regex(/^\d{4}-\d{2}-\d{2}$/)),
   sampleSize: z.number().int().min(1),
@@ -133,6 +135,15 @@ export async function buildGrowthRecordModule(app: FastifyInstance) {
     });
     if (!flock) return { error: 'NOT_FOUND' };
 
+    // Idempotent create: a replayed offline-sync create carries the same
+    // client-supplied id — return the existing row instead of duplicating.
+    if (data.id) {
+      const existing = await prisma.growthRecord.findFirst({
+        where: { id: data.id, flock: { organizationId } },
+      });
+      if (existing) return existing;
+    }
+
     return prisma.growthRecord.create({
       data: {
         ...data,
@@ -146,7 +157,7 @@ export async function buildGrowthRecordModule(app: FastifyInstance) {
 
   app.patch('/:id', { preHandler: [authenticate, requireRole('owner', 'manager')] }, async (request, reply) => {
     const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
-    const data = GrowthRecordCreateSchema.partial().omit({ flockId: true }).parse(request.body);
+    const data = GrowthRecordCreateSchema.partial().omit({ flockId: true, id: true }).parse(request.body);
     const _authUser = (request as any).authUser;
     const organizationId = getOrganizationId(request);
 

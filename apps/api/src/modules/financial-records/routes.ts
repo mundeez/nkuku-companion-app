@@ -5,8 +5,10 @@ import { getOrganizationId } from '../../core/tenancy/scope.js';
 import { AuditService } from '../../core/finance/audit.service.js';
 import { bulkRateLimit } from '../../core/security/rate-limiter.js';
 import { checkFlockWritable, assertFlockWritable, evaluateFlockWrite } from '../broiler-flocks/check-flock-locked.js';
+import { clientSuppliedIdSchema } from '../../core/idempotency.js';
 
 const FinancialRecordCreateSchema = z.object({
+  id: clientSuppliedIdSchema,
   flockId: z.string().uuid(),
   recordDate: z.string().datetime().or(z.string().regex(/^\d{4}-\d{2}-\d{2}$/)),
   category: z.enum(['chick_purchase', 'feed', 'vaccines', 'medication', 'labor', 'utilities', 'equipment', 'sales', 'other']),
@@ -173,6 +175,15 @@ export async function buildFinancialRecordModule(app: FastifyInstance) {
     });
     if (!flock) return { error: 'NOT_FOUND' };
 
+    // Idempotent create: a replayed offline-sync create carries the same
+    // client-supplied id — return the existing row instead of duplicating.
+    if (data.id) {
+      const existing = await prisma.financialRecord.findFirst({
+        where: { id: data.id, flock: { organizationId } },
+      });
+      if (existing) return existing;
+    }
+
     const created = await prisma.financialRecord.create({
       data: {
         ...data,
@@ -197,7 +208,7 @@ export async function buildFinancialRecordModule(app: FastifyInstance) {
 
   app.patch('/:id', { preHandler: [authenticate, requireRole('owner', 'manager')] }, async (request, reply) => {
     const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
-    const data = FinancialRecordCreateSchema.partial().omit({ flockId: true }).parse(request.body);
+    const data = FinancialRecordCreateSchema.partial().omit({ flockId: true, id: true }).parse(request.body);
     const _authUser = (request as any).authUser;
     const organizationId = getOrganizationId(request);
 

@@ -19,10 +19,12 @@ import { computeDailyWater, computeVaccineMixVolume, isWaterRoute } from '../../
 import { buildVaccinationDayNotes } from '../../core/vaccination-notes.js';
 import { displayDayOf } from '../../core/day-convention.js';
 import { scoreCauseAgainstDiseases } from '../../core/disease-matching.js';
+import { clientSuppliedIdSchema } from '../../core/idempotency.js';
 
 const dateOrIso = z.string().datetime().or(z.string().regex(/^\d{4}-\d{2}-\d{2}$/));
 
 const FlockCreateSchema = z.object({
+  id: clientSuppliedIdSchema,
   name: z.string().min(1).max(100),
   breedId: z.string().uuid(),
   supplierId: z.string().uuid().optional(),
@@ -478,8 +480,20 @@ export async function buildBroilerFlockModule(app: FastifyInstance) {
       if (!schedule) return { error: 'VACCINATION_SCHEDULE_NOT_FOUND' };
     }
 
+    // Idempotent create: a replayed offline-sync create carries the same
+    // client-supplied id — return the existing flock instead of duplicating
+    // it (and its auto-generated chick-purchase financial record).
+    if (data.id) {
+      const existing = await prisma.broilerFlock.findFirst({
+        where: { id: data.id, organizationId },
+        include: { breed: true, supplier: { select: { name: true } }, vaccinationSchedule: { select: { id: true, name: true } } },
+      });
+      if (existing) return existing;
+    }
+
     const flock = await prisma.broilerFlock.create({
       data: {
+        id: data.id,
         name: data.name,
         breedId: data.breedId,
         supplierId: data.supplierId,

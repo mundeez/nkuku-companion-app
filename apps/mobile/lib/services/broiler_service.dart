@@ -1,5 +1,6 @@
 import 'dart:developer';
 import 'package:dio/dio.dart';
+import 'package:uuid/uuid.dart';
 import '../models/breed.dart';
 import '../models/chick_addition.dart';
 import '../models/disease_ref.dart';
@@ -32,6 +33,19 @@ class BroilerServiceException implements Exception {
 }
 
 class BroilerService {
+  /// Client-supplied UUID for idempotent creates. The API accepts `id` on
+  /// record creation, so a sync-queue replay after a timeout dedupes on the
+  /// server instead of double-posting (financial records auto-create journal
+  /// entries — duplicates there are expensive). Reuses a real existing id;
+  /// generates a fresh uuid v4 for new records (and legacy `pending_*`
+  /// placeholder ids, which are not valid UUIDs).
+  static String _clientId(String existing) {
+    if (existing.isNotEmpty && !existing.startsWith('pending_')) {
+      return existing;
+    }
+    return const Uuid().v4();
+  }
+
   // Flocks
   //
   // Uses stale-while-revalidate via OfflineRepository:
@@ -92,16 +106,19 @@ class BroilerService {
   }
 
   static Future<BroilerFlock> getFlock(String id) async {
-    final res = await ApiService.dio.get('/api/v1/broiler-flocks/$id');
-    _assertOk(res);
-    final payload = res.data['flock'] ?? res.data;
-    return BroilerFlock.fromJson(payload);
+    // Online-first with Drift-cache fallback (offline-safe).
+    final data = await OfflineRepository.instance.getFlockDetail(id);
+    if (data == null) throw BroilerServiceException('Flock not found');
+    final payload = data['flock'] ?? data;
+    return BroilerFlock.fromJson(Map<String, dynamic>.from(payload as Map));
   }
 
   static Future<BroilerFlock> createFlock(BroilerFlock flock) async {
+    final clientId = _clientId(flock.id);
+    final payload = {...flock.toJson(), 'id': clientId};
     try {
       final res = await ApiService.dio
-          .post('/api/v1/broiler-flocks', data: flock.toJson());
+          .post('/api/v1/broiler-flocks', data: payload);
       _assertOk(res);
       ConnectivityService.instance.markOnline();
       return BroilerFlock.fromJson(res.data);
@@ -114,9 +131,10 @@ class BroilerService {
         await OfflineRepository.instance.enqueueSync(
           entityType: 'flock',
           operation: 'create',
-          payload: flock.toJson(),
+          entityId: clientId,
+          payload: payload,
         );
-        return flock.copyWith(id: 'pending_${DateTime.now().millisecondsSinceEpoch}');
+        return flock.copyWith(id: clientId);
       }
       rethrow;
     }
@@ -273,16 +291,23 @@ class BroilerService {
     return (res.data as List).map((e) => Supplier.fromJson(e)).toList();
   }
 
-  // Growth records
+  // Growth records — online-first with Drift-cache fallback via
+  // OfflineRepository (cache is populated on every successful fetch).
   static Future<List<GrowthRecord>> getGrowthRecords(String flockId) async {
-    final res = await ApiService.dio.get(
-      '/api/v1/growth-records',
-      queryParameters: {'flockId': flockId},
-    );
-    _assertOk(res);
-    if (res.data is Map && res.data['error'] != null)
-      throw BroilerServiceException(res.data['error']);
-    return (res.data as List).map((e) => GrowthRecord.fromJson(e)).toList();
+    final rows = await OfflineRepository.instance.getGrowthRecords(flockId);
+    final records = rows
+        .map((r) => GrowthRecord(
+              id: r.id,
+              flockId: r.flockId,
+              recordDate: DateTime.parse(r.recordDate),
+              sampleSize: r.sampleSize ?? 0,
+              avgWeight: r.avgWeight ?? 0,
+              notes: r.notes,
+            ))
+        .toList();
+    // API returns ascending; the cache query returns descending.
+    records.sort((a, b) => a.recordDate.compareTo(b.recordDate));
+    return records;
   }
 
   static Future<GrowthRecordAnalysis> getGrowthAnalysis(String flockId) async {
@@ -295,9 +320,11 @@ class BroilerService {
   }
 
   static Future<GrowthRecord> createGrowthRecord(GrowthRecord record) async {
+    final clientId = _clientId(record.id);
+    final payload = {...record.toJson(), 'id': clientId};
     try {
       final res = await ApiService.dio
-          .post('/api/v1/growth-records', data: record.toJson());
+          .post('/api/v1/growth-records', data: payload);
       _assertOk(res);
       ConnectivityService.instance.markOnline();
       return GrowthRecord.fromJson(res.data);
@@ -310,9 +337,10 @@ class BroilerService {
         await OfflineRepository.instance.enqueueSync(
           entityType: 'growth_record',
           operation: 'create',
-          payload: record.toJson(),
+          entityId: clientId,
+          payload: payload,
         );
-        return record;
+        return record.copyWith(id: clientId);
       }
       rethrow;
     }
@@ -367,16 +395,23 @@ class BroilerService {
     }
   }
 
-  // Feed records
+  // Feed records — online-first with Drift-cache fallback.
   static Future<List<FeedRecord>> getFeedRecords(String flockId) async {
-    final res = await ApiService.dio.get(
-      '/api/v1/feed-records',
-      queryParameters: {'flockId': flockId},
-    );
-    _assertOk(res);
-    if (res.data is Map && res.data['error'] != null)
-      throw BroilerServiceException(res.data['error']);
-    return (res.data as List).map((e) => FeedRecord.fromJson(e)).toList();
+    final rows = await OfflineRepository.instance.getFeedRecords(flockId);
+    final records = rows
+        .map((r) => FeedRecord(
+              id: r.id,
+              flockId: r.flockId,
+              recordDate: DateTime.parse(r.recordDate),
+              feedType: r.feedType ?? '',
+              feedBrand: r.feedBrand,
+              quantityKg: r.quantityKg ?? 0,
+              costZmw: r.costZmw,
+              notes: r.notes,
+            ))
+        .toList();
+    records.sort((a, b) => a.recordDate.compareTo(b.recordDate));
+    return records;
   }
 
   static Future<FeedSummary> getFeedSummary(String flockId) async {
@@ -389,9 +424,11 @@ class BroilerService {
   }
 
   static Future<FeedRecord> createFeedRecord(FeedRecord record) async {
+    final clientId = _clientId(record.id);
+    final payload = {...record.toJson(), 'id': clientId};
     try {
       final res = await ApiService.dio
-          .post('/api/v1/feed-records', data: record.toJson());
+          .post('/api/v1/feed-records', data: payload);
       _assertOk(res);
       ConnectivityService.instance.markOnline();
       return FeedRecord.fromJson(res.data);
@@ -404,9 +441,10 @@ class BroilerService {
         await OfflineRepository.instance.enqueueSync(
           entityType: 'feed_record',
           operation: 'create',
-          payload: record.toJson(),
+          entityId: clientId,
+          payload: payload,
         );
-        return record;
+        return record.copyWith(id: clientId);
       }
       rethrow;
     }
@@ -482,9 +520,11 @@ class BroilerService {
   }
 
   static Future<FeedPurchase> createFeedPurchase(FeedPurchase purchase) async {
+    final clientId = _clientId(purchase.id);
+    final payload = {...purchase.toJson(), 'id': clientId};
     try {
       final res = await ApiService.dio
-          .post('/api/v1/feed-purchases', data: purchase.toJson());
+          .post('/api/v1/feed-purchases', data: payload);
       _assertOk(res);
       ConnectivityService.instance.markOnline();
       return FeedPurchase.fromJson(res.data);
@@ -497,9 +537,10 @@ class BroilerService {
         await OfflineRepository.instance.enqueueSync(
           entityType: 'feed_purchase',
           operation: 'create',
-          payload: purchase.toJson(),
+          entityId: clientId,
+          payload: payload,
         );
-        return purchase;
+        return purchase.copyWith(id: clientId);
       }
       rethrow;
     }
@@ -620,16 +661,23 @@ class BroilerService {
     }
   }
 
-  // Water records
+  // Water records — online-first with Drift-cache fallback.
   static Future<List<WaterRecord>> getWaterRecords(String flockId) async {
-    final res = await ApiService.dio.get(
-      '/api/v1/water-records',
-      queryParameters: {'flockId': flockId},
-    );
-    _assertOk(res);
-    if (res.data is Map && res.data['error'] != null)
-      throw BroilerServiceException(res.data['error']);
-    return (res.data as List).map((e) => WaterRecord.fromJson(e)).toList();
+    final rows = await OfflineRepository.instance.getWaterRecords(flockId);
+    final records = rows
+        .map((r) => WaterRecord(
+              id: r.id,
+              flockId: r.flockId,
+              recordDate: DateTime.parse(r.recordDate),
+              quantityLiters: r.quantityLiters ?? 0,
+              ph: r.ph,
+              temperature: r.temperature,
+              costZmw: r.costZmw,
+              notes: r.notes,
+            ))
+        .toList();
+    records.sort((a, b) => a.recordDate.compareTo(b.recordDate));
+    return records;
   }
 
   static Future<WaterRatio> getWaterRatio(String flockId) async {
@@ -642,9 +690,11 @@ class BroilerService {
   }
 
   static Future<WaterRecord> createWaterRecord(WaterRecord record) async {
+    final clientId = _clientId(record.id);
+    final payload = {...record.toJson(), 'id': clientId};
     try {
       final res = await ApiService.dio
-          .post('/api/v1/water-records', data: record.toJson());
+          .post('/api/v1/water-records', data: payload);
       _assertOk(res);
       ConnectivityService.instance.markOnline();
       return WaterRecord.fromJson(res.data);
@@ -657,9 +707,10 @@ class BroilerService {
         await OfflineRepository.instance.enqueueSync(
           entityType: 'water_record',
           operation: 'create',
-          payload: record.toJson(),
+          entityId: clientId,
+          payload: payload,
         );
-        return record;
+        return record.copyWith(id: clientId);
       }
       rethrow;
     }
@@ -714,16 +765,27 @@ class BroilerService {
     }
   }
 
-  // Mortality events
+  // Mortality events — online-first with Drift-cache fallback.
   static Future<List<MortalityEvent>> getMortalityEvents(String flockId) async {
-    final res = await ApiService.dio.get(
-      '/api/v1/mortality-events',
-      queryParameters: {'flockId': flockId},
-    );
-    _assertOk(res);
-    if (res.data is Map && res.data['error'] != null)
-      throw BroilerServiceException(res.data['error']);
-    return (res.data as List).map((e) => MortalityEvent.fromJson(e)).toList();
+    final rows = await OfflineRepository.instance.getMortalityEvents(flockId);
+    final records = rows
+        .map((r) => MortalityEvent(
+              id: r.id,
+              flockId: r.flockId,
+              eventDate: DateTime.parse(r.eventDate),
+              count: r.count,
+              cause: r.cause,
+              ageDays: r.ageDays,
+              costZmw: r.costZmw,
+              notes: r.notes,
+              diseaseId: r.diseaseId,
+              disease: r.diseaseId != null && r.diseaseName != null
+                  ? DiseaseRef(id: r.diseaseId!, name: r.diseaseName!)
+                  : null,
+            ))
+        .toList();
+    records.sort((a, b) => a.eventDate.compareTo(b.eventDate));
+    return records;
   }
 
   static Future<MortalitySummary> getMortalitySummary(String flockId) async {
@@ -747,9 +809,11 @@ class BroilerService {
 
   static Future<MortalityEvent> createMortalityEvent(
       MortalityEvent event) async {
+    final clientId = _clientId(event.id);
+    final payload = {...event.toJson(), 'id': clientId};
     try {
       final res = await ApiService.dio
-          .post('/api/v1/mortality-events', data: event.toJson());
+          .post('/api/v1/mortality-events', data: payload);
       _assertOk(res);
       ConnectivityService.instance.markOnline();
       return MortalityEvent.fromJson(res.data);
@@ -762,9 +826,10 @@ class BroilerService {
         await OfflineRepository.instance.enqueueSync(
           entityType: 'mortality_event',
           operation: 'create',
-          payload: event.toJson(),
+          entityId: clientId,
+          payload: payload,
         );
-        return event;
+        return event.copyWith(id: clientId);
       }
       rethrow;
     }
@@ -819,17 +884,31 @@ class BroilerService {
     }
   }
 
-  // Vaccination events
+  // Vaccination events — online-first with Drift-cache fallback.
+  // NOTE: the cache stores adminDate in the eventDate column; rows cached
+  // before schema v6 may have a null eventDate and are skipped.
   static Future<List<VaccinationEvent>> getVaccinationEvents(
       String flockId) async {
-    final res = await ApiService.dio.get(
-      '/api/v1/vaccination-events',
-      queryParameters: {'flockId': flockId},
-    );
-    _assertOk(res);
-    if (res.data is Map && res.data['error'] != null)
-      throw BroilerServiceException(res.data['error']);
-    return (res.data as List).map((e) => VaccinationEvent.fromJson(e)).toList();
+    final rows = await OfflineRepository.instance.getVaccinationEvents(flockId);
+    final records = rows
+        .where((r) => r.eventDate != null)
+        .map((r) => VaccinationEvent(
+              id: r.id,
+              flockId: r.flockId,
+              vaccineName: r.vaccineName,
+              vaccineType: r.vaccineType,
+              adminDate: DateTime.parse(r.eventDate!),
+              adminMethod: r.adminMethod ?? '',
+              ageDays: r.ageDays ?? 0,
+              costZmw: r.costZmw,
+              nextDueDate: r.nextDueDate != null
+                  ? DateTime.tryParse(r.nextDueDate!)
+                  : null,
+              notes: r.notes,
+            ))
+        .toList();
+    records.sort((a, b) => a.adminDate.compareTo(b.adminDate));
+    return records;
   }
 
   static Future<VaccinationScheduleStatus> getVaccinationScheduleStatus(
@@ -873,9 +952,11 @@ class BroilerService {
 
   static Future<VaccinationEvent> createVaccinationEvent(
       VaccinationEvent event) async {
+    final clientId = _clientId(event.id);
+    final payload = {...event.toJson(), 'id': clientId};
     try {
       final res = await ApiService.dio
-          .post('/api/v1/vaccination-events', data: event.toJson());
+          .post('/api/v1/vaccination-events', data: payload);
       _assertOk(res);
       ConnectivityService.instance.markOnline();
       return VaccinationEvent.fromJson(res.data);
@@ -888,9 +969,10 @@ class BroilerService {
         await OfflineRepository.instance.enqueueSync(
           entityType: 'vaccination_event',
           operation: 'create',
-          payload: event.toJson(),
+          entityId: clientId,
+          payload: payload,
         );
-        return event;
+        return event.copyWith(id: clientId);
       }
       rethrow;
     }
@@ -945,17 +1027,24 @@ class BroilerService {
     }
   }
 
-  // Financial records
+  // Financial records — online-first with Drift-cache fallback.
   static Future<List<FinancialRecord>> getFinancialRecords(
       String flockId) async {
-    final res = await ApiService.dio.get(
-      '/api/v1/financial-records',
-      queryParameters: {'flockId': flockId},
-    );
-    _assertOk(res);
-    if (res.data is Map && res.data['error'] != null)
-      throw BroilerServiceException(res.data['error']);
-    return (res.data as List).map((e) => FinancialRecord.fromJson(e)).toList();
+    final rows = await OfflineRepository.instance.getFinancialRecords(flockId);
+    final records = rows
+        .map((r) => FinancialRecord(
+              id: r.id,
+              flockId: r.flockId,
+              recordDate: DateTime.parse(r.recordDate),
+              category: r.category,
+              description: r.description ?? '',
+              amountZmw: r.amountZmw,
+              isIncome: r.isIncome,
+              notes: r.notes,
+            ))
+        .toList();
+    // API returns descending; the cache query also returns descending.
+    return records;
   }
 
   static Future<FinancialSummary> getFinancialSummary(String flockId) async {
@@ -969,9 +1058,11 @@ class BroilerService {
 
   static Future<FinancialRecord> createFinancialRecord(
       FinancialRecord record) async {
+    final clientId = _clientId(record.id);
+    final payload = {...record.toJson(), 'id': clientId};
     try {
       final res = await ApiService.dio
-          .post('/api/v1/financial-records', data: record.toJson());
+          .post('/api/v1/financial-records', data: payload);
       _assertOk(res);
       ConnectivityService.instance.markOnline();
       return FinancialRecord.fromJson(res.data);
@@ -984,9 +1075,10 @@ class BroilerService {
         await OfflineRepository.instance.enqueueSync(
           entityType: 'financial_record',
           operation: 'create',
-          payload: record.toJson(),
+          entityId: clientId,
+          payload: payload,
         );
-        return record;
+        return record.copyWith(id: clientId);
       }
       rethrow;
     }
@@ -1160,19 +1252,27 @@ class BroilerService {
     }
   }
 
-  // Environmental records
+  // Environmental records — online-first with Drift-cache fallback.
   static Future<List<EnvironmentalRecord>> getEnvironmentalRecords(
       String flockId) async {
-    final res = await ApiService.dio.get(
-      '/api/v1/environmental-records',
-      queryParameters: {'flockId': flockId},
-    );
-    _assertOk(res);
-    if (res.data is Map && res.data['error'] != null)
-      throw BroilerServiceException(res.data['error']);
-    return (res.data as List)
-        .map((e) => EnvironmentalRecord.fromJson(e))
+    final rows =
+        await OfflineRepository.instance.getEnvironmentalRecords(flockId);
+    final records = rows
+        .map((r) => EnvironmentalRecord(
+              id: r.id,
+              flockId: r.flockId,
+              recordDate: DateTime.parse(r.recordDate),
+              timeOfDay: r.timeOfDay,
+              temperatureC: r.temperatureC,
+              humidityPct: r.humidityPct,
+              ammoniaPpm: r.ammoniaPpm,
+              lightHours: r.lightHours,
+              litterScore: r.litterScore,
+              ventilationNote: r.ventilationNote,
+              notes: r.notes,
+            ))
         .toList();
+    return records;
   }
 
   static Future<EnvironmentalRecord> createEnvironmentalRecord(
@@ -1289,8 +1389,47 @@ class BroilerService {
     return FlockCalendarSummary.fromJson(res.data);
   }
 
-  // Sale records
+  // Sale records — online-first with Drift-cache fallback. Filtered
+  // queries must hit the API (the cache is unfiltered); on a network
+  // failure they degrade to the unfiltered cache rather than nothing.
+  static Future<({List<SaleRecord> items, int total})> _saleRecordsFromCache(
+      String flockId) async {
+    final rows = await OfflineRepository.instance.getSaleRecords(flockId);
+    final items = rows.map((r) {
+      final paid = r.amountPaidZmw ?? 0;
+      final total = r.totalAmountZmw;
+      return SaleRecord(
+        id: r.id,
+        flockId: r.flockId,
+        saleDate: DateTime.parse(r.saleDate),
+        customerName: r.customerName,
+        customerPhone: r.customerPhone,
+        birdCount: r.birdCount,
+        avgWeightKg: r.avgWeightKg,
+        pricePerBirdZmw: r.pricePerBirdZmw,
+        totalAmountZmw: total,
+        paymentStatus: r.paymentStatus,
+        amountPaidZmw: r.amountPaidZmw,
+        remainingDueZmw: (total - paid) > 0 ? total - paid : 0,
+        paidPct: total > 0 ? ((paid / total) * 1000).round() / 10 : 0,
+        notes: r.notes,
+      );
+    }).toList();
+    return (items: items, total: items.length);
+  }
+
   static Future<({List<SaleRecord> items, int total})> getSaleRecords(
+      String flockId, {SalesFilter? filter}) async {
+    if (filter == null) return _saleRecordsFromCache(flockId);
+    try {
+      return await _getSaleRecordsFromApi(flockId, filter: filter);
+    } on DioException catch (e) {
+      if (_isNetworkError(e)) return _saleRecordsFromCache(flockId);
+      rethrow;
+    }
+  }
+
+  static Future<({List<SaleRecord> items, int total})> _getSaleRecordsFromApi(
       String flockId, {SalesFilter? filter}) async {
     final params = <String, dynamic>{'flockId': flockId};
     if (filter != null) params.addAll(filter.toQueryParams());
@@ -1400,9 +1539,11 @@ class BroilerService {
   }
 
   static Future<SaleRecord> createSaleRecord(SaleRecord record) async {
+    final clientId = _clientId(record.id);
+    final payload = {...record.toJson(), 'id': clientId};
     try {
       final res = await ApiService.dio
-          .post('/api/v1/sale-records', data: record.toJson());
+          .post('/api/v1/sale-records', data: payload);
       _assertOk(res);
       ConnectivityService.instance.markOnline();
       return SaleRecord.fromJson(res.data);
@@ -1415,9 +1556,10 @@ class BroilerService {
         await OfflineRepository.instance.enqueueSync(
           entityType: 'sale_record',
           operation: 'create',
-          payload: record.toJson(),
+          entityId: clientId,
+          payload: payload,
         );
-        return record.copyWith(id: 'pending_${DateTime.now().millisecondsSinceEpoch}');
+        return record.copyWith(id: clientId);
       }
       rethrow;
     }

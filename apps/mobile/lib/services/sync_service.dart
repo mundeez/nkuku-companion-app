@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:developer';
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'api_service.dart';
 import 'connectivity_service.dart';
 import 'offline_repository.dart';
@@ -29,6 +30,9 @@ class SyncService {
   DateTime? _lastSyncAt;
   Timer? _periodicTimer;
   static const _syncInterval = Duration(minutes: 5);
+
+  /// Live flag for UI (sync status banner) — true while a sync cycle runs.
+  final ValueNotifier<bool> syncInProgress = ValueNotifier<bool>(false);
 
   /// The last time a sync cycle completed (null if never synced).
   DateTime? get lastSyncAt => _lastSyncAt;
@@ -61,8 +65,13 @@ class SyncService {
     if (!_initialized || !ConnectivityService.instance.isOnline) return;
     if (_syncing) return; // prevent concurrent sync runs
     _syncing = true;
+    syncInProgress.value = true;
 
     try {
+      // Temp-ID → server-ID map accumulated from earlier create replays in
+      // this and previous sync cycles (persisted in Drift).
+      final idMappings = await OfflineRepository.instance.getIdMappings();
+      await OfflineRepository.instance.refreshPendingSyncCount();
       final pending = await OfflineRepository.instance.getPendingSyncs();
       if (pending.isEmpty) {
         _pendingCount = 0;
@@ -80,7 +89,7 @@ class SyncService {
         }
 
         try {
-          await _processEntry(entry);
+          await _processEntry(entry, idMappings);
           await OfflineRepository.instance.markSyncDone(entry.id);
           _pendingCount--;
           log('Sync: completed ${entry.entityType}/${entry.operation}',
@@ -115,22 +124,68 @@ class SyncService {
       _lastSyncAt = DateTime.now();
     } finally {
       _syncing = false;
+      syncInProgress.value = false;
+      await OfflineRepository.instance.refreshPendingSyncCount();
     }
   }
 
-  Future<void> _processEntry(dynamic entry) async {
+  /// Recursively rewrites any string value that matches a known temp ID
+  /// (e.g. a `pending_*` flock id or a client UUID whose server id differed)
+  /// to the mapped server id. Applied to sync payloads before replay so
+  /// child records created offline against a not-yet-synced parent resolve
+  /// correctly.
+  dynamic _remapIds(dynamic value, Map<String, String> idMappings) {
+    if (value is String) return idMappings[value] ?? value;
+    if (value is Map) {
+      return value.map((k, v) => MapEntry(k.toString(), _remapIds(v, idMappings)));
+    }
+    if (value is List) {
+      return value.map((e) => _remapIds(e, idMappings)).toList();
+    }
+    return value;
+  }
+
+  /// POSTs a queued create and, when the server returns an id different
+  /// from the client/temp id we sent, persists a tempId→serverId mapping so
+  /// later queue entries (updates/deletes/children referencing the temp id)
+  /// are rewritten before replay.
+  Future<void> _createRecord(
+    Dio dio,
+    String url,
+    Map<String, dynamic> payload,
+    String? tempKey,
+    Map<String, String> idMappings,
+  ) async {
+    final res = await dio.post(url, data: payload);
+    _assertOk(res);
+    final serverId = res.data is Map ? res.data['id'] : null;
+    if (serverId is String && tempKey != null && serverId != tempKey) {
+      await OfflineRepository.instance.putIdMapping(tempKey, serverId);
+      idMappings[tempKey] = serverId;
+      log('Sync: mapped temp id $tempKey → server id $serverId',
+          name: 'SyncService');
+    }
+  }
+
+  Future<void> _processEntry(dynamic entry, Map<String, String> idMappings) async {
     final entityType = entry.entityType as String;
     final operation = entry.operation as String;
-    final entityId = entry.entityId as String?;
-    final payload = jsonDecode(entry.payload as String) as Map<String, dynamic>;
+    final rawPayload = jsonDecode(entry.payload as String);
+    // The temp key is the client-supplied id captured BEFORE remapping —
+    // for creates it is the entityId (or payload['id'] for legacy rows).
+    final tempKey = (entry.entityId as String?) ??
+        (rawPayload is Map ? rawPayload['id'] as String? : null);
+    var entityId = entry.entityId as String?;
+    final payload = (_remapIds(rawPayload, idMappings) as Map)
+        .cast<String, dynamic>();
+    if (entityId != null) entityId = idMappings[entityId] ?? entityId;
     final dio = ApiService.dio;
 
     switch (entityType) {
       case 'flock':
         switch (operation) {
           case 'create':
-            final res = await dio.post('/api/v1/broiler-flocks', data: payload);
-            _assertOk(res);
+            await _createRecord(dio, '/api/v1/broiler-flocks', payload, tempKey, idMappings);
             break;
           case 'update':
             final res = await dio.patch('/api/v1/broiler-flocks/$entityId', data: payload);
@@ -145,8 +200,7 @@ class SyncService {
 
       case 'growth_record':
         if (operation == 'create') {
-          final res = await dio.post('/api/v1/growth-records', data: payload);
-          _assertOk(res);
+          await _createRecord(dio, '/api/v1/growth-records', payload, tempKey, idMappings);
         } else if (operation == 'update') {
           final res = await dio.patch('/api/v1/growth-records/$entityId', data: payload);
           _assertOk(res);
@@ -158,8 +212,7 @@ class SyncService {
 
       case 'feed_record':
         if (operation == 'create') {
-          final res = await dio.post('/api/v1/feed-records', data: payload);
-          _assertOk(res);
+          await _createRecord(dio, '/api/v1/feed-records', payload, tempKey, idMappings);
         } else if (operation == 'update') {
           final res = await dio.patch('/api/v1/feed-records/$entityId', data: payload);
           _assertOk(res);
@@ -171,8 +224,7 @@ class SyncService {
 
       case 'water_record':
         if (operation == 'create') {
-          final res = await dio.post('/api/v1/water-records', data: payload);
-          _assertOk(res);
+          await _createRecord(dio, '/api/v1/water-records', payload, tempKey, idMappings);
         } else if (operation == 'update') {
           final res = await dio.patch('/api/v1/water-records/$entityId', data: payload);
           _assertOk(res);
@@ -184,8 +236,7 @@ class SyncService {
 
       case 'mortality_event':
         if (operation == 'create') {
-          final res = await dio.post('/api/v1/mortality-events', data: payload);
-          _assertOk(res);
+          await _createRecord(dio, '/api/v1/mortality-events', payload, tempKey, idMappings);
         } else if (operation == 'update') {
           final res = await dio.patch('/api/v1/mortality-events/$entityId', data: payload);
           _assertOk(res);
@@ -197,8 +248,7 @@ class SyncService {
 
       case 'vaccination_event':
         if (operation == 'create') {
-          final res = await dio.post('/api/v1/vaccination-events', data: payload);
-          _assertOk(res);
+          await _createRecord(dio, '/api/v1/vaccination-events', payload, tempKey, idMappings);
         } else if (operation == 'update') {
           final res = await dio.patch('/api/v1/vaccination-events/$entityId', data: payload);
           _assertOk(res);
@@ -210,8 +260,7 @@ class SyncService {
 
       case 'financial_record':
         if (operation == 'create') {
-          final res = await dio.post('/api/v1/financial-records', data: payload);
-          _assertOk(res);
+          await _createRecord(dio, '/api/v1/financial-records', payload, tempKey, idMappings);
         } else if (operation == 'update') {
           final res = await dio.patch('/api/v1/financial-records/$entityId', data: payload);
           _assertOk(res);
@@ -223,8 +272,7 @@ class SyncService {
 
       case 'sale_record':
         if (operation == 'create') {
-          final res = await dio.post('/api/v1/sale-records', data: payload);
-          _assertOk(res);
+          await _createRecord(dio, '/api/v1/sale-records', payload, tempKey, idMappings);
         } else if (operation == 'update') {
           final res = await dio.patch('/api/v1/sale-records/$entityId', data: payload);
           _assertOk(res);
@@ -236,8 +284,7 @@ class SyncService {
 
       case 'feed_purchase':
         if (operation == 'create') {
-          final res = await dio.post('/api/v1/feed-purchases', data: payload);
-          _assertOk(res);
+          await _createRecord(dio, '/api/v1/feed-purchases', payload, tempKey, idMappings);
         } else if (operation == 'update') {
           final res = await dio.patch('/api/v1/feed-purchases/$entityId', data: payload);
           _assertOk(res);
@@ -249,8 +296,7 @@ class SyncService {
 
       case 'medication_record':
         if (operation == 'create') {
-          final res = await dio.post('/api/v1/medication-records', data: payload);
-          _assertOk(res);
+          await _createRecord(dio, '/api/v1/medication-records', payload, tempKey, idMappings);
         } else if (operation == 'update') {
           final res = await dio.patch('/api/v1/medication-records/$entityId', data: payload);
           _assertOk(res);
@@ -262,8 +308,7 @@ class SyncService {
 
       case 'environmental_record':
         if (operation == 'create') {
-          final res = await dio.post('/api/v1/environmental-records', data: payload);
-          _assertOk(res);
+          await _createRecord(dio, '/api/v1/environmental-records', payload, tempKey, idMappings);
         } else if (operation == 'update') {
           final res = await dio.patch('/api/v1/environmental-records/$entityId', data: payload);
           _assertOk(res);
@@ -275,8 +320,7 @@ class SyncService {
 
       case 'flock_task':
         if (operation == 'create') {
-          final res = await dio.post('/api/v1/flock-tasks', data: payload);
-          _assertOk(res);
+          await _createRecord(dio, '/api/v1/flock-tasks', payload, tempKey, idMappings);
         } else if (operation == 'delete') {
           final res = await dio.delete('/api/v1/flock-tasks/$entityId');
           _assertOk(res);

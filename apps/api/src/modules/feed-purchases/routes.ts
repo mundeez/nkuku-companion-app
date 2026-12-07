@@ -7,8 +7,10 @@ import { AuditService } from '../../core/finance/audit.service.js';
 import { JournalEngine } from '../../core/double-entry/journal.engine.js';
 import { AutoPostService } from '../../core/double-entry/auto-post.service.js';
 import { checkFlockWritable, assertFlockWritable } from '../broiler-flocks/check-flock-locked.js';
+import { clientSuppliedIdSchema } from '../../core/idempotency.js';
 
 const FeedPurchaseCreateSchema = z.object({
+  id: clientSuppliedIdSchema,
   flockId: z.string().uuid(),
   feedStageId: z.string().uuid().optional(),
   supplierId: z.string().uuid().optional(),
@@ -40,7 +42,7 @@ async function materializeBags(prisma: any, purchase: any, fromIndex = 1) {
   if (rows.length) await prisma.feedBag.createMany({ data: rows });
 }
 
-const FeedPurchaseUpdateSchema = FeedPurchaseCreateSchema.partial().omit({ flockId: true });
+const FeedPurchaseUpdateSchema = FeedPurchaseCreateSchema.partial().omit({ flockId: true, id: true });
 
 export async function buildFeedPurchaseModule(app: FastifyInstance) {
   const prisma = (app as any).prisma;
@@ -78,6 +80,16 @@ export async function buildFeedPurchaseModule(app: FastifyInstance) {
     });
     if (!flock) return reply.status(404).send({ error: 'NOT_FOUND' });
 
+    // Idempotent create: a replayed offline-sync create carries the same
+    // client-supplied id — return the existing row instead of duplicating
+    // it (bags, financial record and journal entry would all double-post).
+    if (data.id) {
+      const existing = await prisma.feedPurchase.findFirst({
+        where: { id: data.id, organizationId },
+      });
+      if (existing) return existing;
+    }
+
     // Validate that feedStageId and supplierId belong to the caller's organization
     // to prevent cross-tenant information leakage.
     if (data.feedStageId) {
@@ -98,6 +110,7 @@ export async function buildFeedPurchaseModule(app: FastifyInstance) {
     // Create the FeedPurchase
     const purchase = await prisma.feedPurchase.create({
       data: {
+        id: data.id,
         organizationId,
         flockId: data.flockId,
         feedStageId: data.feedStageId ?? null,

@@ -101,8 +101,11 @@ class CachedVaccinationEvents extends Table {
   TextColumn get id => text()();
   TextColumn get flockId => text()();
   TextColumn get vaccineName => text()();
+  TextColumn get vaccineType => text().nullable()();
   TextColumn get eventDate => text().nullable()();
   TextColumn get adminMethod => text().nullable()();
+  IntColumn get ageDays => integer().nullable()();
+  TextColumn get nextDueDate => text().nullable()();
   RealColumn get costZmw => real().nullable()();
   TextColumn get notes => text().nullable()();
   DateTimeColumn get cachedAt => dateTime().withDefault(currentDateAndTime)();
@@ -226,6 +229,21 @@ class CachedSuppliers extends Table {
 
   @override
   Set<Column> get primaryKey => {id};
+}
+
+/// Temp-ID → server-ID reconciliation for offline sync. When a queued
+/// create is replayed and the server assigns a different id than the
+/// client-supplied one, subsequent queued ops referencing the temp id are
+/// rewritten through this map. Intentionally NOT cleared on logout — the
+/// sync queue survives logout, so its mappings must too.
+@DataClassName('SyncIdMapping')
+class SyncIdMappings extends Table {
+  TextColumn get tempId => text()();
+  TextColumn get serverId => text()();
+  DateTimeColumn get createdAt => dateTime().withDefault(currentDateAndTime)();
+
+  @override
+  Set<Column> get primaryKey => {tempId};
 }
 
 /// Sync metadata — tracks when each entity type was last synced.

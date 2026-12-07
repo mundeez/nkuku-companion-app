@@ -1,9 +1,16 @@
 import 'dart:convert';
 import 'dart:developer';
 import 'package:drift/drift.dart';
+import 'package:flutter/foundation.dart';
 import '../database/app_database.dart';
 import 'api_service.dart';
 import 'connectivity_service.dart';
+
+/// Live count of 'pending' sync-queue entries. Updated by
+/// [OfflineRepository.enqueueSync] and [OfflineRepository.refreshPendingSyncCount];
+/// listened to by the sync status banner/badge so they reflect queue changes
+/// without polling.
+final ValueNotifier<int> pendingSyncQueueCount = ValueNotifier<int>(0);
 
 /// Single source of truth for offline data access.
 ///
@@ -130,6 +137,9 @@ class OfflineRepository {
           'name': flock.name,
           'breedId': flock.breedId,
           'breedName': flock.breedName,
+          // Nested shapes so BroilerFlock.fromJson picks up the names.
+          'breed': flock.breedName != null ? {'name': flock.breedName} : null,
+          'supplier': flock.supplierName != null ? {'name': flock.supplierName} : null,
           'supplierId': flock.supplierId,
           'supplierName': flock.supplierName,
           'startDate': flock.startDate,
@@ -318,8 +328,12 @@ class OfflineRepository {
       id: Value(r['id'] as String),
       flockId: Value(flockId),
       vaccineName: Value(r['vaccineName'].toString()),
-      eventDate: Value(r['eventDate']?.toString()),
+      vaccineType: Value(r['vaccineType']?.toString()),
+      // The API field is adminDate (there is no eventDate column).
+      eventDate: Value((r['adminDate'] ?? r['eventDate'])?.toString()),
       adminMethod: Value(r['adminMethod']?.toString()),
+      ageDays: Value(_toIntOrNull(r['ageDays'])),
+      nextDueDate: Value(r['nextDueDate']?.toString()),
       costZmw: Value(_toDouble(r['costZmw'])),
       notes: Value(r['notes']?.toString()),
     )).toList();
@@ -402,6 +416,45 @@ class OfflineRepository {
     return await db.getSaleRecords(flockId);
   }
 
+  // ── Environmental records ───────────────────
+
+  Future<List<CachedEnvironmentalRecord>> getEnvironmentalRecords(String flockId, {bool forceRefresh = false}) async {
+    if (ConnectivityService.instance.isOnline || forceRefresh) {
+      try {
+        return await _refreshEnvironmentalRecords(flockId);
+      } catch (e) {
+        log('OfflineRepository: API fetch failed for environmental records, falling back to cache: $e',
+            name: 'OfflineRepository');
+      }
+    }
+    return await db.getEnvironmentalRecords(flockId);
+  }
+
+  Future<List<CachedEnvironmentalRecord>> _refreshEnvironmentalRecords(String flockId) async {
+    final res = await ApiService.dio.get(
+      '/api/v1/environmental-records',
+      queryParameters: {'flockId': flockId},
+    );
+    ConnectivityService.instance.markOnline();
+    final records = (res.data as List).cast<Map<String, dynamic>>();
+    final companions = records.map((r) => CachedEnvironmentalRecordsCompanion(
+      id: Value(r['id'] as String),
+      flockId: Value(flockId),
+      recordDate: Value(r['recordDate'].toString()),
+      timeOfDay: Value(r['timeOfDay']?.toString()),
+      temperatureC: Value(_toDouble(r['temperatureC'])),
+      humidityPct: Value(_toDouble(r['humidityPct'])),
+      ammoniaPpm: Value(_toDouble(r['ammoniaPpm'])),
+      lightHours: Value(_toDouble(r['lightHours'])),
+      litterScore: Value(_toIntOrNull(r['litterScore'])),
+      ventilationNote: Value(r['ventilationNote']?.toString()),
+      notes: Value(r['notes']?.toString()),
+    )).toList();
+    await db.upsertEnvironmentalRecords(companions);
+    await db.enforceStorageCap(flockId, 100);
+    return await db.getEnvironmentalRecords(flockId);
+  }
+
   // ── Alerts ───────────────────────────────────
 
   Future<List<CachedAlert>> getAlerts({bool forceRefresh = false}) async {
@@ -466,13 +519,35 @@ class OfflineRepository {
     String? entityId,
     required Map<String, dynamic> payload,
   }) async {
-    return await db.enqueueSync(SyncQueueCompanion(
+    final id = await db.enqueueSync(SyncQueueCompanion(
       entityType: Value(entityType),
       operation: Value(operation),
       entityId: Value(entityId),
       payload: Value(jsonEncode(payload)),
     ));
+    await refreshPendingSyncCount();
+    return id;
   }
+
+  /// Re-reads the pending-queue count into [pendingSyncQueueCount] so UI
+  /// badges/banners stay live. Called after enqueues and by SyncService
+  /// at the start/end of each sync cycle.
+  Future<void> refreshPendingSyncCount() async {
+    if (!_initialized) return;
+    pendingSyncQueueCount.value = await db.pendingSyncCount();
+  }
+
+  /// Temp-ID → server-ID reconciliation for offline sync (see
+  /// SyncIdMappings table). NOT cleared on logout — the queue survives.
+  Future<void> putIdMapping(String tempId, String serverId) =>
+      db.putIdMapping(tempId, serverId);
+  Future<Map<String, String>> getIdMappings() => db.getIdMappings();
+
+  /// True when a 'pending' sync entry exists for [entityType]/[entityId]
+  /// (optionally filtered to a single operation, e.g. 'create').
+  Future<bool> hasPendingSyncFor(String entityType, String entityId,
+          {String? operation}) =>
+      db.hasPendingSyncFor(entityType, entityId, operation: operation);
 
   Future<List<SyncQueueEntry>> getPendingSyncs() => db.getPendingSyncs();
   Future<List<SyncQueueEntry>> getFailedSyncs() => db.getFailedSyncs();
@@ -480,11 +555,27 @@ class OfflineRepository {
   Future<int> pendingSyncCount() => db.pendingSyncCount();
   Future<void> markSyncDone(int id) => db.markSyncDone(id);
   Future<void> markSyncFailed(int id, String error) => db.markSyncFailed(id, error);
-  Future<void> markSyncPending(int id) => db.markSyncPending(id);
-  Future<int> retryFailedSyncs() => db.retryFailedSyncs();
-  Future<void> removeSync(int id) => db.removeSync(id);
-  Future<void> clearDoneSyncs() => db.clearDoneSyncs();
-  Future<void> clearSkippedSyncs() => db.clearSkippedSyncs();
+  Future<void> markSyncPending(int id) async {
+    await db.markSyncPending(id);
+    await refreshPendingSyncCount();
+  }
+  Future<int> retryFailedSyncs() async {
+    final n = await db.retryFailedSyncs();
+    await refreshPendingSyncCount();
+    return n;
+  }
+  Future<void> removeSync(int id) async {
+    await db.removeSync(id);
+    await refreshPendingSyncCount();
+  }
+  Future<void> clearDoneSyncs() async {
+    await db.clearDoneSyncs();
+    await refreshPendingSyncCount();
+  }
+  Future<void> clearSkippedSyncs() async {
+    await db.clearSkippedSyncs();
+    await refreshPendingSyncCount();
+  }
 
   // ── Cache management ─────────────────────────
 

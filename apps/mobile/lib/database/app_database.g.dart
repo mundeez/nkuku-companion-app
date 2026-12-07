@@ -2829,6 +2829,12 @@ class $CachedVaccinationEventsTable extends CachedVaccinationEvents
   late final GeneratedColumn<String> vaccineName = GeneratedColumn<String>(
       'vaccine_name', aliasedName, false,
       type: DriftSqlType.string, requiredDuringInsert: true);
+  static const VerificationMeta _vaccineTypeMeta =
+      const VerificationMeta('vaccineType');
+  @override
+  late final GeneratedColumn<String> vaccineType = GeneratedColumn<String>(
+      'vaccine_type', aliasedName, true,
+      type: DriftSqlType.string, requiredDuringInsert: false);
   static const VerificationMeta _eventDateMeta =
       const VerificationMeta('eventDate');
   @override
@@ -2840,6 +2846,18 @@ class $CachedVaccinationEventsTable extends CachedVaccinationEvents
   @override
   late final GeneratedColumn<String> adminMethod = GeneratedColumn<String>(
       'admin_method', aliasedName, true,
+      type: DriftSqlType.string, requiredDuringInsert: false);
+  static const VerificationMeta _ageDaysMeta =
+      const VerificationMeta('ageDays');
+  @override
+  late final GeneratedColumn<int> ageDays = GeneratedColumn<int>(
+      'age_days', aliasedName, true,
+      type: DriftSqlType.int, requiredDuringInsert: false);
+  static const VerificationMeta _nextDueDateMeta =
+      const VerificationMeta('nextDueDate');
+  @override
+  late final GeneratedColumn<String> nextDueDate = GeneratedColumn<String>(
+      'next_due_date', aliasedName, true,
       type: DriftSqlType.string, requiredDuringInsert: false);
   static const VerificationMeta _costZmwMeta =
       const VerificationMeta('costZmw');
@@ -2865,8 +2883,11 @@ class $CachedVaccinationEventsTable extends CachedVaccinationEvents
         id,
         flockId,
         vaccineName,
+        vaccineType,
         eventDate,
         adminMethod,
+        ageDays,
+        nextDueDate,
         costZmw,
         notes,
         cachedAt
@@ -2901,6 +2922,12 @@ class $CachedVaccinationEventsTable extends CachedVaccinationEvents
     } else if (isInserting) {
       context.missing(_vaccineNameMeta);
     }
+    if (data.containsKey('vaccine_type')) {
+      context.handle(
+          _vaccineTypeMeta,
+          vaccineType.isAcceptableOrUnknown(
+              data['vaccine_type']!, _vaccineTypeMeta));
+    }
     if (data.containsKey('event_date')) {
       context.handle(_eventDateMeta,
           eventDate.isAcceptableOrUnknown(data['event_date']!, _eventDateMeta));
@@ -2910,6 +2937,16 @@ class $CachedVaccinationEventsTable extends CachedVaccinationEvents
           _adminMethodMeta,
           adminMethod.isAcceptableOrUnknown(
               data['admin_method']!, _adminMethodMeta));
+    }
+    if (data.containsKey('age_days')) {
+      context.handle(_ageDaysMeta,
+          ageDays.isAcceptableOrUnknown(data['age_days']!, _ageDaysMeta));
+    }
+    if (data.containsKey('next_due_date')) {
+      context.handle(
+          _nextDueDateMeta,
+          nextDueDate.isAcceptableOrUnknown(
+              data['next_due_date']!, _nextDueDateMeta));
     }
     if (data.containsKey('cost_zmw')) {
       context.handle(_costZmwMeta,
@@ -2938,10 +2975,16 @@ class $CachedVaccinationEventsTable extends CachedVaccinationEvents
           .read(DriftSqlType.string, data['${effectivePrefix}flock_id'])!,
       vaccineName: attachedDatabase.typeMapping
           .read(DriftSqlType.string, data['${effectivePrefix}vaccine_name'])!,
+      vaccineType: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}vaccine_type']),
       eventDate: attachedDatabase.typeMapping
           .read(DriftSqlType.string, data['${effectivePrefix}event_date']),
       adminMethod: attachedDatabase.typeMapping
           .read(DriftSqlType.string, data['${effectivePrefix}admin_method']),
+      ageDays: attachedDatabase.typeMapping
+          .read(DriftSqlType.int, data['${effectivePrefix}age_days']),
+      nextDueDate: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}next_due_date']),
       costZmw: attachedDatabase.typeMapping
           .read(DriftSqlType.double, data['${effectivePrefix}cost_zmw']),
       notes: attachedDatabase.typeMapping
@@ -2962,8 +3005,11 @@ class CachedVaccinationEvent extends DataClass
   final String id;
   final String flockId;
   final String vaccineName;
+  final String? vaccineType;
   final String? eventDate;
   final String? adminMethod;
+  final int? ageDays;
+  final String? nextDueDate;
   final double? costZmw;
   final String? notes;
   final DateTime cachedAt;
@@ -2971,8 +3017,11 @@ class CachedVaccinationEvent extends DataClass
       {required this.id,
       required this.flockId,
       required this.vaccineName,
+      this.vaccineType,
       this.eventDate,
       this.adminMethod,
+      this.ageDays,
+      this.nextDueDate,
       this.costZmw,
       this.notes,
       required this.cachedAt});
@@ -2982,11 +3031,20 @@ class CachedVaccinationEvent extends DataClass
     map['id'] = Variable<String>(id);
     map['flock_id'] = Variable<String>(flockId);
     map['vaccine_name'] = Variable<String>(vaccineName);
+    if (!nullToAbsent || vaccineType != null) {
+      map['vaccine_type'] = Variable<String>(vaccineType);
+    }
     if (!nullToAbsent || eventDate != null) {
       map['event_date'] = Variable<String>(eventDate);
     }
     if (!nullToAbsent || adminMethod != null) {
       map['admin_method'] = Variable<String>(adminMethod);
+    }
+    if (!nullToAbsent || ageDays != null) {
+      map['age_days'] = Variable<int>(ageDays);
+    }
+    if (!nullToAbsent || nextDueDate != null) {
+      map['next_due_date'] = Variable<String>(nextDueDate);
     }
     if (!nullToAbsent || costZmw != null) {
       map['cost_zmw'] = Variable<double>(costZmw);
@@ -3003,12 +3061,21 @@ class CachedVaccinationEvent extends DataClass
       id: Value(id),
       flockId: Value(flockId),
       vaccineName: Value(vaccineName),
+      vaccineType: vaccineType == null && nullToAbsent
+          ? const Value.absent()
+          : Value(vaccineType),
       eventDate: eventDate == null && nullToAbsent
           ? const Value.absent()
           : Value(eventDate),
       adminMethod: adminMethod == null && nullToAbsent
           ? const Value.absent()
           : Value(adminMethod),
+      ageDays: ageDays == null && nullToAbsent
+          ? const Value.absent()
+          : Value(ageDays),
+      nextDueDate: nextDueDate == null && nullToAbsent
+          ? const Value.absent()
+          : Value(nextDueDate),
       costZmw: costZmw == null && nullToAbsent
           ? const Value.absent()
           : Value(costZmw),
@@ -3025,8 +3092,11 @@ class CachedVaccinationEvent extends DataClass
       id: serializer.fromJson<String>(json['id']),
       flockId: serializer.fromJson<String>(json['flockId']),
       vaccineName: serializer.fromJson<String>(json['vaccineName']),
+      vaccineType: serializer.fromJson<String?>(json['vaccineType']),
       eventDate: serializer.fromJson<String?>(json['eventDate']),
       adminMethod: serializer.fromJson<String?>(json['adminMethod']),
+      ageDays: serializer.fromJson<int?>(json['ageDays']),
+      nextDueDate: serializer.fromJson<String?>(json['nextDueDate']),
       costZmw: serializer.fromJson<double?>(json['costZmw']),
       notes: serializer.fromJson<String?>(json['notes']),
       cachedAt: serializer.fromJson<DateTime>(json['cachedAt']),
@@ -3039,8 +3109,11 @@ class CachedVaccinationEvent extends DataClass
       'id': serializer.toJson<String>(id),
       'flockId': serializer.toJson<String>(flockId),
       'vaccineName': serializer.toJson<String>(vaccineName),
+      'vaccineType': serializer.toJson<String?>(vaccineType),
       'eventDate': serializer.toJson<String?>(eventDate),
       'adminMethod': serializer.toJson<String?>(adminMethod),
+      'ageDays': serializer.toJson<int?>(ageDays),
+      'nextDueDate': serializer.toJson<String?>(nextDueDate),
       'costZmw': serializer.toJson<double?>(costZmw),
       'notes': serializer.toJson<String?>(notes),
       'cachedAt': serializer.toJson<DateTime>(cachedAt),
@@ -3051,8 +3124,11 @@ class CachedVaccinationEvent extends DataClass
           {String? id,
           String? flockId,
           String? vaccineName,
+          Value<String?> vaccineType = const Value.absent(),
           Value<String?> eventDate = const Value.absent(),
           Value<String?> adminMethod = const Value.absent(),
+          Value<int?> ageDays = const Value.absent(),
+          Value<String?> nextDueDate = const Value.absent(),
           Value<double?> costZmw = const Value.absent(),
           Value<String?> notes = const Value.absent(),
           DateTime? cachedAt}) =>
@@ -3060,8 +3136,11 @@ class CachedVaccinationEvent extends DataClass
         id: id ?? this.id,
         flockId: flockId ?? this.flockId,
         vaccineName: vaccineName ?? this.vaccineName,
+        vaccineType: vaccineType.present ? vaccineType.value : this.vaccineType,
         eventDate: eventDate.present ? eventDate.value : this.eventDate,
         adminMethod: adminMethod.present ? adminMethod.value : this.adminMethod,
+        ageDays: ageDays.present ? ageDays.value : this.ageDays,
+        nextDueDate: nextDueDate.present ? nextDueDate.value : this.nextDueDate,
         costZmw: costZmw.present ? costZmw.value : this.costZmw,
         notes: notes.present ? notes.value : this.notes,
         cachedAt: cachedAt ?? this.cachedAt,
@@ -3073,9 +3152,14 @@ class CachedVaccinationEvent extends DataClass
       flockId: data.flockId.present ? data.flockId.value : this.flockId,
       vaccineName:
           data.vaccineName.present ? data.vaccineName.value : this.vaccineName,
+      vaccineType:
+          data.vaccineType.present ? data.vaccineType.value : this.vaccineType,
       eventDate: data.eventDate.present ? data.eventDate.value : this.eventDate,
       adminMethod:
           data.adminMethod.present ? data.adminMethod.value : this.adminMethod,
+      ageDays: data.ageDays.present ? data.ageDays.value : this.ageDays,
+      nextDueDate:
+          data.nextDueDate.present ? data.nextDueDate.value : this.nextDueDate,
       costZmw: data.costZmw.present ? data.costZmw.value : this.costZmw,
       notes: data.notes.present ? data.notes.value : this.notes,
       cachedAt: data.cachedAt.present ? data.cachedAt.value : this.cachedAt,
@@ -3088,8 +3172,11 @@ class CachedVaccinationEvent extends DataClass
           ..write('id: $id, ')
           ..write('flockId: $flockId, ')
           ..write('vaccineName: $vaccineName, ')
+          ..write('vaccineType: $vaccineType, ')
           ..write('eventDate: $eventDate, ')
           ..write('adminMethod: $adminMethod, ')
+          ..write('ageDays: $ageDays, ')
+          ..write('nextDueDate: $nextDueDate, ')
           ..write('costZmw: $costZmw, ')
           ..write('notes: $notes, ')
           ..write('cachedAt: $cachedAt')
@@ -3098,8 +3185,8 @@ class CachedVaccinationEvent extends DataClass
   }
 
   @override
-  int get hashCode => Object.hash(id, flockId, vaccineName, eventDate,
-      adminMethod, costZmw, notes, cachedAt);
+  int get hashCode => Object.hash(id, flockId, vaccineName, vaccineType,
+      eventDate, adminMethod, ageDays, nextDueDate, costZmw, notes, cachedAt);
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
@@ -3107,8 +3194,11 @@ class CachedVaccinationEvent extends DataClass
           other.id == this.id &&
           other.flockId == this.flockId &&
           other.vaccineName == this.vaccineName &&
+          other.vaccineType == this.vaccineType &&
           other.eventDate == this.eventDate &&
           other.adminMethod == this.adminMethod &&
+          other.ageDays == this.ageDays &&
+          other.nextDueDate == this.nextDueDate &&
           other.costZmw == this.costZmw &&
           other.notes == this.notes &&
           other.cachedAt == this.cachedAt);
@@ -3119,8 +3209,11 @@ class CachedVaccinationEventsCompanion
   final Value<String> id;
   final Value<String> flockId;
   final Value<String> vaccineName;
+  final Value<String?> vaccineType;
   final Value<String?> eventDate;
   final Value<String?> adminMethod;
+  final Value<int?> ageDays;
+  final Value<String?> nextDueDate;
   final Value<double?> costZmw;
   final Value<String?> notes;
   final Value<DateTime> cachedAt;
@@ -3129,8 +3222,11 @@ class CachedVaccinationEventsCompanion
     this.id = const Value.absent(),
     this.flockId = const Value.absent(),
     this.vaccineName = const Value.absent(),
+    this.vaccineType = const Value.absent(),
     this.eventDate = const Value.absent(),
     this.adminMethod = const Value.absent(),
+    this.ageDays = const Value.absent(),
+    this.nextDueDate = const Value.absent(),
     this.costZmw = const Value.absent(),
     this.notes = const Value.absent(),
     this.cachedAt = const Value.absent(),
@@ -3140,8 +3236,11 @@ class CachedVaccinationEventsCompanion
     required String id,
     required String flockId,
     required String vaccineName,
+    this.vaccineType = const Value.absent(),
     this.eventDate = const Value.absent(),
     this.adminMethod = const Value.absent(),
+    this.ageDays = const Value.absent(),
+    this.nextDueDate = const Value.absent(),
     this.costZmw = const Value.absent(),
     this.notes = const Value.absent(),
     this.cachedAt = const Value.absent(),
@@ -3153,8 +3252,11 @@ class CachedVaccinationEventsCompanion
     Expression<String>? id,
     Expression<String>? flockId,
     Expression<String>? vaccineName,
+    Expression<String>? vaccineType,
     Expression<String>? eventDate,
     Expression<String>? adminMethod,
+    Expression<int>? ageDays,
+    Expression<String>? nextDueDate,
     Expression<double>? costZmw,
     Expression<String>? notes,
     Expression<DateTime>? cachedAt,
@@ -3164,8 +3266,11 @@ class CachedVaccinationEventsCompanion
       if (id != null) 'id': id,
       if (flockId != null) 'flock_id': flockId,
       if (vaccineName != null) 'vaccine_name': vaccineName,
+      if (vaccineType != null) 'vaccine_type': vaccineType,
       if (eventDate != null) 'event_date': eventDate,
       if (adminMethod != null) 'admin_method': adminMethod,
+      if (ageDays != null) 'age_days': ageDays,
+      if (nextDueDate != null) 'next_due_date': nextDueDate,
       if (costZmw != null) 'cost_zmw': costZmw,
       if (notes != null) 'notes': notes,
       if (cachedAt != null) 'cached_at': cachedAt,
@@ -3177,8 +3282,11 @@ class CachedVaccinationEventsCompanion
       {Value<String>? id,
       Value<String>? flockId,
       Value<String>? vaccineName,
+      Value<String?>? vaccineType,
       Value<String?>? eventDate,
       Value<String?>? adminMethod,
+      Value<int?>? ageDays,
+      Value<String?>? nextDueDate,
       Value<double?>? costZmw,
       Value<String?>? notes,
       Value<DateTime>? cachedAt,
@@ -3187,8 +3295,11 @@ class CachedVaccinationEventsCompanion
       id: id ?? this.id,
       flockId: flockId ?? this.flockId,
       vaccineName: vaccineName ?? this.vaccineName,
+      vaccineType: vaccineType ?? this.vaccineType,
       eventDate: eventDate ?? this.eventDate,
       adminMethod: adminMethod ?? this.adminMethod,
+      ageDays: ageDays ?? this.ageDays,
+      nextDueDate: nextDueDate ?? this.nextDueDate,
       costZmw: costZmw ?? this.costZmw,
       notes: notes ?? this.notes,
       cachedAt: cachedAt ?? this.cachedAt,
@@ -3208,11 +3319,20 @@ class CachedVaccinationEventsCompanion
     if (vaccineName.present) {
       map['vaccine_name'] = Variable<String>(vaccineName.value);
     }
+    if (vaccineType.present) {
+      map['vaccine_type'] = Variable<String>(vaccineType.value);
+    }
     if (eventDate.present) {
       map['event_date'] = Variable<String>(eventDate.value);
     }
     if (adminMethod.present) {
       map['admin_method'] = Variable<String>(adminMethod.value);
+    }
+    if (ageDays.present) {
+      map['age_days'] = Variable<int>(ageDays.value);
+    }
+    if (nextDueDate.present) {
+      map['next_due_date'] = Variable<String>(nextDueDate.value);
     }
     if (costZmw.present) {
       map['cost_zmw'] = Variable<double>(costZmw.value);
@@ -3235,8 +3355,11 @@ class CachedVaccinationEventsCompanion
           ..write('id: $id, ')
           ..write('flockId: $flockId, ')
           ..write('vaccineName: $vaccineName, ')
+          ..write('vaccineType: $vaccineType, ')
           ..write('eventDate: $eventDate, ')
           ..write('adminMethod: $adminMethod, ')
+          ..write('ageDays: $ageDays, ')
+          ..write('nextDueDate: $nextDueDate, ')
           ..write('costZmw: $costZmw, ')
           ..write('notes: $notes, ')
           ..write('cachedAt: $cachedAt, ')
@@ -6800,6 +6923,236 @@ class SyncQueueCompanion extends UpdateCompanion<SyncQueueEntry> {
   }
 }
 
+class $SyncIdMappingsTable extends SyncIdMappings
+    with TableInfo<$SyncIdMappingsTable, SyncIdMapping> {
+  @override
+  final GeneratedDatabase attachedDatabase;
+  final String? _alias;
+  $SyncIdMappingsTable(this.attachedDatabase, [this._alias]);
+  static const VerificationMeta _tempIdMeta = const VerificationMeta('tempId');
+  @override
+  late final GeneratedColumn<String> tempId = GeneratedColumn<String>(
+      'temp_id', aliasedName, false,
+      type: DriftSqlType.string, requiredDuringInsert: true);
+  static const VerificationMeta _serverIdMeta =
+      const VerificationMeta('serverId');
+  @override
+  late final GeneratedColumn<String> serverId = GeneratedColumn<String>(
+      'server_id', aliasedName, false,
+      type: DriftSqlType.string, requiredDuringInsert: true);
+  static const VerificationMeta _createdAtMeta =
+      const VerificationMeta('createdAt');
+  @override
+  late final GeneratedColumn<DateTime> createdAt = GeneratedColumn<DateTime>(
+      'created_at', aliasedName, false,
+      type: DriftSqlType.dateTime,
+      requiredDuringInsert: false,
+      defaultValue: currentDateAndTime);
+  @override
+  List<GeneratedColumn> get $columns => [tempId, serverId, createdAt];
+  @override
+  String get aliasedName => _alias ?? actualTableName;
+  @override
+  String get actualTableName => $name;
+  static const String $name = 'sync_id_mappings';
+  @override
+  VerificationContext validateIntegrity(Insertable<SyncIdMapping> instance,
+      {bool isInserting = false}) {
+    final context = VerificationContext();
+    final data = instance.toColumns(true);
+    if (data.containsKey('temp_id')) {
+      context.handle(_tempIdMeta,
+          tempId.isAcceptableOrUnknown(data['temp_id']!, _tempIdMeta));
+    } else if (isInserting) {
+      context.missing(_tempIdMeta);
+    }
+    if (data.containsKey('server_id')) {
+      context.handle(_serverIdMeta,
+          serverId.isAcceptableOrUnknown(data['server_id']!, _serverIdMeta));
+    } else if (isInserting) {
+      context.missing(_serverIdMeta);
+    }
+    if (data.containsKey('created_at')) {
+      context.handle(_createdAtMeta,
+          createdAt.isAcceptableOrUnknown(data['created_at']!, _createdAtMeta));
+    }
+    return context;
+  }
+
+  @override
+  Set<GeneratedColumn> get $primaryKey => {tempId};
+  @override
+  SyncIdMapping map(Map<String, dynamic> data, {String? tablePrefix}) {
+    final effectivePrefix = tablePrefix != null ? '$tablePrefix.' : '';
+    return SyncIdMapping(
+      tempId: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}temp_id'])!,
+      serverId: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}server_id'])!,
+      createdAt: attachedDatabase.typeMapping
+          .read(DriftSqlType.dateTime, data['${effectivePrefix}created_at'])!,
+    );
+  }
+
+  @override
+  $SyncIdMappingsTable createAlias(String alias) {
+    return $SyncIdMappingsTable(attachedDatabase, alias);
+  }
+}
+
+class SyncIdMapping extends DataClass implements Insertable<SyncIdMapping> {
+  final String tempId;
+  final String serverId;
+  final DateTime createdAt;
+  const SyncIdMapping(
+      {required this.tempId, required this.serverId, required this.createdAt});
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    map['temp_id'] = Variable<String>(tempId);
+    map['server_id'] = Variable<String>(serverId);
+    map['created_at'] = Variable<DateTime>(createdAt);
+    return map;
+  }
+
+  SyncIdMappingsCompanion toCompanion(bool nullToAbsent) {
+    return SyncIdMappingsCompanion(
+      tempId: Value(tempId),
+      serverId: Value(serverId),
+      createdAt: Value(createdAt),
+    );
+  }
+
+  factory SyncIdMapping.fromJson(Map<String, dynamic> json,
+      {ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return SyncIdMapping(
+      tempId: serializer.fromJson<String>(json['tempId']),
+      serverId: serializer.fromJson<String>(json['serverId']),
+      createdAt: serializer.fromJson<DateTime>(json['createdAt']),
+    );
+  }
+  @override
+  Map<String, dynamic> toJson({ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return <String, dynamic>{
+      'tempId': serializer.toJson<String>(tempId),
+      'serverId': serializer.toJson<String>(serverId),
+      'createdAt': serializer.toJson<DateTime>(createdAt),
+    };
+  }
+
+  SyncIdMapping copyWith(
+          {String? tempId, String? serverId, DateTime? createdAt}) =>
+      SyncIdMapping(
+        tempId: tempId ?? this.tempId,
+        serverId: serverId ?? this.serverId,
+        createdAt: createdAt ?? this.createdAt,
+      );
+  SyncIdMapping copyWithCompanion(SyncIdMappingsCompanion data) {
+    return SyncIdMapping(
+      tempId: data.tempId.present ? data.tempId.value : this.tempId,
+      serverId: data.serverId.present ? data.serverId.value : this.serverId,
+      createdAt: data.createdAt.present ? data.createdAt.value : this.createdAt,
+    );
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('SyncIdMapping(')
+          ..write('tempId: $tempId, ')
+          ..write('serverId: $serverId, ')
+          ..write('createdAt: $createdAt')
+          ..write(')'))
+        .toString();
+  }
+
+  @override
+  int get hashCode => Object.hash(tempId, serverId, createdAt);
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SyncIdMapping &&
+          other.tempId == this.tempId &&
+          other.serverId == this.serverId &&
+          other.createdAt == this.createdAt);
+}
+
+class SyncIdMappingsCompanion extends UpdateCompanion<SyncIdMapping> {
+  final Value<String> tempId;
+  final Value<String> serverId;
+  final Value<DateTime> createdAt;
+  final Value<int> rowid;
+  const SyncIdMappingsCompanion({
+    this.tempId = const Value.absent(),
+    this.serverId = const Value.absent(),
+    this.createdAt = const Value.absent(),
+    this.rowid = const Value.absent(),
+  });
+  SyncIdMappingsCompanion.insert({
+    required String tempId,
+    required String serverId,
+    this.createdAt = const Value.absent(),
+    this.rowid = const Value.absent(),
+  })  : tempId = Value(tempId),
+        serverId = Value(serverId);
+  static Insertable<SyncIdMapping> custom({
+    Expression<String>? tempId,
+    Expression<String>? serverId,
+    Expression<DateTime>? createdAt,
+    Expression<int>? rowid,
+  }) {
+    return RawValuesInsertable({
+      if (tempId != null) 'temp_id': tempId,
+      if (serverId != null) 'server_id': serverId,
+      if (createdAt != null) 'created_at': createdAt,
+      if (rowid != null) 'rowid': rowid,
+    });
+  }
+
+  SyncIdMappingsCompanion copyWith(
+      {Value<String>? tempId,
+      Value<String>? serverId,
+      Value<DateTime>? createdAt,
+      Value<int>? rowid}) {
+    return SyncIdMappingsCompanion(
+      tempId: tempId ?? this.tempId,
+      serverId: serverId ?? this.serverId,
+      createdAt: createdAt ?? this.createdAt,
+      rowid: rowid ?? this.rowid,
+    );
+  }
+
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    if (tempId.present) {
+      map['temp_id'] = Variable<String>(tempId.value);
+    }
+    if (serverId.present) {
+      map['server_id'] = Variable<String>(serverId.value);
+    }
+    if (createdAt.present) {
+      map['created_at'] = Variable<DateTime>(createdAt.value);
+    }
+    if (rowid.present) {
+      map['rowid'] = Variable<int>(rowid.value);
+    }
+    return map;
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('SyncIdMappingsCompanion(')
+          ..write('tempId: $tempId, ')
+          ..write('serverId: $serverId, ')
+          ..write('createdAt: $createdAt, ')
+          ..write('rowid: $rowid')
+          ..write(')'))
+        .toString();
+  }
+}
+
 abstract class _$AppDatabase extends GeneratedDatabase {
   _$AppDatabase(QueryExecutor e) : super(e);
   $AppDatabaseManager get managers => $AppDatabaseManager(this);
@@ -6828,6 +7181,7 @@ abstract class _$AppDatabase extends GeneratedDatabase {
   late final $CachedSyncMetadatasTable cachedSyncMetadatas =
       $CachedSyncMetadatasTable(this);
   late final $SyncQueueTable syncQueue = $SyncQueueTable(this);
+  late final $SyncIdMappingsTable syncIdMappings = $SyncIdMappingsTable(this);
   @override
   Iterable<TableInfo<Table, Object?>> get allTables =>
       allSchemaEntities.whereType<TableInfo<Table, Object?>>();
@@ -6846,7 +7200,8 @@ abstract class _$AppDatabase extends GeneratedDatabase {
         cachedSaleRecords,
         cachedSuppliers,
         cachedSyncMetadatas,
-        syncQueue
+        syncQueue,
+        syncIdMappings
       ];
 }
 
@@ -8197,8 +8552,11 @@ typedef $$CachedVaccinationEventsTableCreateCompanionBuilder
   required String id,
   required String flockId,
   required String vaccineName,
+  Value<String?> vaccineType,
   Value<String?> eventDate,
   Value<String?> adminMethod,
+  Value<int?> ageDays,
+  Value<String?> nextDueDate,
   Value<double?> costZmw,
   Value<String?> notes,
   Value<DateTime> cachedAt,
@@ -8209,8 +8567,11 @@ typedef $$CachedVaccinationEventsTableUpdateCompanionBuilder
   Value<String> id,
   Value<String> flockId,
   Value<String> vaccineName,
+  Value<String?> vaccineType,
   Value<String?> eventDate,
   Value<String?> adminMethod,
+  Value<int?> ageDays,
+  Value<String?> nextDueDate,
   Value<double?> costZmw,
   Value<String?> notes,
   Value<DateTime> cachedAt,
@@ -8235,11 +8596,20 @@ class $$CachedVaccinationEventsTableFilterComposer
   ColumnFilters<String> get vaccineName => $composableBuilder(
       column: $table.vaccineName, builder: (column) => ColumnFilters(column));
 
+  ColumnFilters<String> get vaccineType => $composableBuilder(
+      column: $table.vaccineType, builder: (column) => ColumnFilters(column));
+
   ColumnFilters<String> get eventDate => $composableBuilder(
       column: $table.eventDate, builder: (column) => ColumnFilters(column));
 
   ColumnFilters<String> get adminMethod => $composableBuilder(
       column: $table.adminMethod, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<int> get ageDays => $composableBuilder(
+      column: $table.ageDays, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<String> get nextDueDate => $composableBuilder(
+      column: $table.nextDueDate, builder: (column) => ColumnFilters(column));
 
   ColumnFilters<double> get costZmw => $composableBuilder(
       column: $table.costZmw, builder: (column) => ColumnFilters(column));
@@ -8269,11 +8639,20 @@ class $$CachedVaccinationEventsTableOrderingComposer
   ColumnOrderings<String> get vaccineName => $composableBuilder(
       column: $table.vaccineName, builder: (column) => ColumnOrderings(column));
 
+  ColumnOrderings<String> get vaccineType => $composableBuilder(
+      column: $table.vaccineType, builder: (column) => ColumnOrderings(column));
+
   ColumnOrderings<String> get eventDate => $composableBuilder(
       column: $table.eventDate, builder: (column) => ColumnOrderings(column));
 
   ColumnOrderings<String> get adminMethod => $composableBuilder(
       column: $table.adminMethod, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<int> get ageDays => $composableBuilder(
+      column: $table.ageDays, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<String> get nextDueDate => $composableBuilder(
+      column: $table.nextDueDate, builder: (column) => ColumnOrderings(column));
 
   ColumnOrderings<double> get costZmw => $composableBuilder(
       column: $table.costZmw, builder: (column) => ColumnOrderings(column));
@@ -8303,11 +8682,20 @@ class $$CachedVaccinationEventsTableAnnotationComposer
   GeneratedColumn<String> get vaccineName => $composableBuilder(
       column: $table.vaccineName, builder: (column) => column);
 
+  GeneratedColumn<String> get vaccineType => $composableBuilder(
+      column: $table.vaccineType, builder: (column) => column);
+
   GeneratedColumn<String> get eventDate =>
       $composableBuilder(column: $table.eventDate, builder: (column) => column);
 
   GeneratedColumn<String> get adminMethod => $composableBuilder(
       column: $table.adminMethod, builder: (column) => column);
+
+  GeneratedColumn<int> get ageDays =>
+      $composableBuilder(column: $table.ageDays, builder: (column) => column);
+
+  GeneratedColumn<String> get nextDueDate => $composableBuilder(
+      column: $table.nextDueDate, builder: (column) => column);
 
   GeneratedColumn<double> get costZmw =>
       $composableBuilder(column: $table.costZmw, builder: (column) => column);
@@ -8353,8 +8741,11 @@ class $$CachedVaccinationEventsTableTableManager extends RootTableManager<
             Value<String> id = const Value.absent(),
             Value<String> flockId = const Value.absent(),
             Value<String> vaccineName = const Value.absent(),
+            Value<String?> vaccineType = const Value.absent(),
             Value<String?> eventDate = const Value.absent(),
             Value<String?> adminMethod = const Value.absent(),
+            Value<int?> ageDays = const Value.absent(),
+            Value<String?> nextDueDate = const Value.absent(),
             Value<double?> costZmw = const Value.absent(),
             Value<String?> notes = const Value.absent(),
             Value<DateTime> cachedAt = const Value.absent(),
@@ -8364,8 +8755,11 @@ class $$CachedVaccinationEventsTableTableManager extends RootTableManager<
             id: id,
             flockId: flockId,
             vaccineName: vaccineName,
+            vaccineType: vaccineType,
             eventDate: eventDate,
             adminMethod: adminMethod,
+            ageDays: ageDays,
+            nextDueDate: nextDueDate,
             costZmw: costZmw,
             notes: notes,
             cachedAt: cachedAt,
@@ -8375,8 +8769,11 @@ class $$CachedVaccinationEventsTableTableManager extends RootTableManager<
             required String id,
             required String flockId,
             required String vaccineName,
+            Value<String?> vaccineType = const Value.absent(),
             Value<String?> eventDate = const Value.absent(),
             Value<String?> adminMethod = const Value.absent(),
+            Value<int?> ageDays = const Value.absent(),
+            Value<String?> nextDueDate = const Value.absent(),
             Value<double?> costZmw = const Value.absent(),
             Value<String?> notes = const Value.absent(),
             Value<DateTime> cachedAt = const Value.absent(),
@@ -8386,8 +8783,11 @@ class $$CachedVaccinationEventsTableTableManager extends RootTableManager<
             id: id,
             flockId: flockId,
             vaccineName: vaccineName,
+            vaccineType: vaccineType,
             eventDate: eventDate,
             adminMethod: adminMethod,
+            ageDays: ageDays,
+            nextDueDate: nextDueDate,
             costZmw: costZmw,
             notes: notes,
             cachedAt: cachedAt,
@@ -10203,6 +10603,150 @@ typedef $$SyncQueueTableProcessedTableManager = ProcessedTableManager<
     ),
     SyncQueueEntry,
     PrefetchHooks Function()>;
+typedef $$SyncIdMappingsTableCreateCompanionBuilder = SyncIdMappingsCompanion
+    Function({
+  required String tempId,
+  required String serverId,
+  Value<DateTime> createdAt,
+  Value<int> rowid,
+});
+typedef $$SyncIdMappingsTableUpdateCompanionBuilder = SyncIdMappingsCompanion
+    Function({
+  Value<String> tempId,
+  Value<String> serverId,
+  Value<DateTime> createdAt,
+  Value<int> rowid,
+});
+
+class $$SyncIdMappingsTableFilterComposer
+    extends Composer<_$AppDatabase, $SyncIdMappingsTable> {
+  $$SyncIdMappingsTableFilterComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnFilters<String> get tempId => $composableBuilder(
+      column: $table.tempId, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<String> get serverId => $composableBuilder(
+      column: $table.serverId, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<DateTime> get createdAt => $composableBuilder(
+      column: $table.createdAt, builder: (column) => ColumnFilters(column));
+}
+
+class $$SyncIdMappingsTableOrderingComposer
+    extends Composer<_$AppDatabase, $SyncIdMappingsTable> {
+  $$SyncIdMappingsTableOrderingComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnOrderings<String> get tempId => $composableBuilder(
+      column: $table.tempId, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<String> get serverId => $composableBuilder(
+      column: $table.serverId, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<DateTime> get createdAt => $composableBuilder(
+      column: $table.createdAt, builder: (column) => ColumnOrderings(column));
+}
+
+class $$SyncIdMappingsTableAnnotationComposer
+    extends Composer<_$AppDatabase, $SyncIdMappingsTable> {
+  $$SyncIdMappingsTableAnnotationComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  GeneratedColumn<String> get tempId =>
+      $composableBuilder(column: $table.tempId, builder: (column) => column);
+
+  GeneratedColumn<String> get serverId =>
+      $composableBuilder(column: $table.serverId, builder: (column) => column);
+
+  GeneratedColumn<DateTime> get createdAt =>
+      $composableBuilder(column: $table.createdAt, builder: (column) => column);
+}
+
+class $$SyncIdMappingsTableTableManager extends RootTableManager<
+    _$AppDatabase,
+    $SyncIdMappingsTable,
+    SyncIdMapping,
+    $$SyncIdMappingsTableFilterComposer,
+    $$SyncIdMappingsTableOrderingComposer,
+    $$SyncIdMappingsTableAnnotationComposer,
+    $$SyncIdMappingsTableCreateCompanionBuilder,
+    $$SyncIdMappingsTableUpdateCompanionBuilder,
+    (
+      SyncIdMapping,
+      BaseReferences<_$AppDatabase, $SyncIdMappingsTable, SyncIdMapping>
+    ),
+    SyncIdMapping,
+    PrefetchHooks Function()> {
+  $$SyncIdMappingsTableTableManager(
+      _$AppDatabase db, $SyncIdMappingsTable table)
+      : super(TableManagerState(
+          db: db,
+          table: table,
+          createFilteringComposer: () =>
+              $$SyncIdMappingsTableFilterComposer($db: db, $table: table),
+          createOrderingComposer: () =>
+              $$SyncIdMappingsTableOrderingComposer($db: db, $table: table),
+          createComputedFieldComposer: () =>
+              $$SyncIdMappingsTableAnnotationComposer($db: db, $table: table),
+          updateCompanionCallback: ({
+            Value<String> tempId = const Value.absent(),
+            Value<String> serverId = const Value.absent(),
+            Value<DateTime> createdAt = const Value.absent(),
+            Value<int> rowid = const Value.absent(),
+          }) =>
+              SyncIdMappingsCompanion(
+            tempId: tempId,
+            serverId: serverId,
+            createdAt: createdAt,
+            rowid: rowid,
+          ),
+          createCompanionCallback: ({
+            required String tempId,
+            required String serverId,
+            Value<DateTime> createdAt = const Value.absent(),
+            Value<int> rowid = const Value.absent(),
+          }) =>
+              SyncIdMappingsCompanion.insert(
+            tempId: tempId,
+            serverId: serverId,
+            createdAt: createdAt,
+            rowid: rowid,
+          ),
+          withReferenceMapper: (p0) => p0
+              .map((e) => (e.readTable(table), BaseReferences(db, table, e)))
+              .toList(),
+          prefetchHooksCallback: null,
+        ));
+}
+
+typedef $$SyncIdMappingsTableProcessedTableManager = ProcessedTableManager<
+    _$AppDatabase,
+    $SyncIdMappingsTable,
+    SyncIdMapping,
+    $$SyncIdMappingsTableFilterComposer,
+    $$SyncIdMappingsTableOrderingComposer,
+    $$SyncIdMappingsTableAnnotationComposer,
+    $$SyncIdMappingsTableCreateCompanionBuilder,
+    $$SyncIdMappingsTableUpdateCompanionBuilder,
+    (
+      SyncIdMapping,
+      BaseReferences<_$AppDatabase, $SyncIdMappingsTable, SyncIdMapping>
+    ),
+    SyncIdMapping,
+    PrefetchHooks Function()>;
 
 class $AppDatabaseManager {
   final _$AppDatabase _db;
@@ -10240,4 +10784,6 @@ class $AppDatabaseManager {
       $$CachedSyncMetadatasTableTableManager(_db, _db.cachedSyncMetadatas);
   $$SyncQueueTableTableManager get syncQueue =>
       $$SyncQueueTableTableManager(_db, _db.syncQueue);
+  $$SyncIdMappingsTableTableManager get syncIdMappings =>
+      $$SyncIdMappingsTableTableManager(_db, _db.syncIdMappings);
 }

@@ -22,12 +22,13 @@ part 'app_database.g.dart';
   CachedSuppliers,
   CachedSyncMetadatas,
   SyncQueue,
+  SyncIdMappings,
 ])
 class AppDatabase extends _$AppDatabase {
   AppDatabase() : super(_openConnection());
 
   @override
-  int get schemaVersion => 5;
+  int get schemaVersion => 6;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -49,6 +50,12 @@ class AppDatabase extends _$AppDatabase {
           if (from < 5) {
             await m.addColumn(cachedMortalityEvents, cachedMortalityEvents.diseaseId);
             await m.addColumn(cachedMortalityEvents, cachedMortalityEvents.diseaseName);
+          }
+          if (from < 6) {
+            await m.createTable(syncIdMappings);
+            await m.addColumn(cachedVaccinationEvents, cachedVaccinationEvents.vaccineType);
+            await m.addColumn(cachedVaccinationEvents, cachedVaccinationEvents.ageDays);
+            await m.addColumn(cachedVaccinationEvents, cachedVaccinationEvents.nextDueDate);
           }
         },
       );
@@ -408,6 +415,45 @@ class AppDatabase extends _$AppDatabase {
   }
 
   Future<List<CachedSupplier>> getAllSuppliers() => select(cachedSuppliers).get();
+
+  // ── Temp-ID → server-ID mappings (offline sync reconciliation) ──
+
+  /// Records that a queued create's client/temp id resolved to [serverId].
+  /// Subsequent queue entries referencing [tempId] are rewritten through
+  /// this map before replay. NOT cleared by clearAllCache — the sync queue
+  /// survives logout, so its mappings must too.
+  Future<void> putIdMapping(String tempId, String serverId) async {
+    await into(syncIdMappings).insertOnConflictUpdate(
+      SyncIdMappingsCompanion(
+        tempId: Value(tempId),
+        serverId: Value(serverId),
+      ),
+    );
+  }
+
+  Future<Map<String, String>> getIdMappings() async {
+    final rows = await select(syncIdMappings).get();
+    return {for (final r in rows) r.tempId: r.serverId};
+  }
+
+  /// True when a 'pending' sync entry exists for [entityType]/[entityId]
+  /// (optionally filtered to a single [operation]). Used to detect
+  /// locally-created-but-not-yet-synced entities (e.g. a flock created
+  /// offline still has a client id the server doesn't know).
+  Future<bool> hasPendingSyncFor(String entityType, String entityId,
+      {String? operation}) async {
+    final rows = await (select(syncQueue)
+          ..where((t) =>
+              t.entityType.equals(entityType) &
+              t.entityId.equals(entityId) &
+              t.status.equals('pending') &
+              (operation == null
+                  ? const Constant(true)
+                  : t.operation.equals(operation)))
+          ..limit(1))
+        .get();
+    return rows.isNotEmpty;
+  }
 
   // ── Sync metadata ───────────────────────────
 

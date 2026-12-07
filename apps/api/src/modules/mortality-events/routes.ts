@@ -4,10 +4,12 @@ import { authenticate, requireRole } from '../auth/routes.js';
 import { getOrganizationId } from '../../core/tenancy/scope.js';
 import { bulkRateLimit } from '../../core/security/rate-limiter.js';
 import { checkFlockWritable, assertFlockWritable, evaluateFlockWrite } from '../broiler-flocks/check-flock-locked.js';
+import { clientSuppliedIdSchema } from '../../core/idempotency.js';
 
 const diseaseInclude = { disease: { select: { id: true, name: true, category: true } } } as const;
 
 const MortalityEventCreateSchema = z.object({
+  id: clientSuppliedIdSchema,
   flockId: z.string().uuid(),
   eventDate: z.string().datetime().or(z.string().regex(/^\d{4}-\d{2}-\d{2}$/)),
   count: z.number().int().min(1),
@@ -126,6 +128,17 @@ export async function buildMortalityEventModule(app: FastifyInstance) {
       return reply.status(400).send({ error: 'DISEASE_NOT_FOUND' });
     }
 
+    // Idempotent create: a replayed offline-sync create carries the same
+    // client-supplied id — return the existing row instead of duplicating
+    // it (and double-decrementing the flock count / auto financial record).
+    if (data.id) {
+      const existing = await prisma.mortalityEvent.findFirst({
+        where: { id: data.id, flock: { organizationId } },
+        include: diseaseInclude,
+      });
+      if (existing) return existing;
+    }
+
     // Update current count
     await prisma.broilerFlock.update({
       where: { id: flockId },
@@ -166,7 +179,7 @@ export async function buildMortalityEventModule(app: FastifyInstance) {
 
   app.patch('/:id', { preHandler: [authenticate, requireRole('owner', 'manager')] }, async (request, reply) => {
     const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
-    const data = MortalityEventCreateSchema.partial().omit({ flockId: true }).parse(request.body);
+    const data = MortalityEventCreateSchema.partial().omit({ flockId: true, id: true }).parse(request.body);
     const _authUser = (request as any).authUser;
     const organizationId = getOrganizationId(request);
 

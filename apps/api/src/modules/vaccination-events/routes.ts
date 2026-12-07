@@ -6,6 +6,7 @@ import { bulkRateLimit } from '../../core/security/rate-limiter.js';
 import { checkFlockWritable, assertFlockWritable, evaluateFlockWrite } from '../broiler-flocks/check-flock-locked.js';
 import { resolveVaccinationSchedule } from '../../core/vaccination-schedule.resolver.js';
 import { displayDayOf, getHatchDayConvention } from '../../core/day-convention.js';
+import { clientSuppliedIdSchema } from '../../core/idempotency.js';
 
 const withDisplayDay = (item: any, convention: string) => ({ ...item, displayDay: displayDayOf(item.ageDays, convention) });
 
@@ -20,6 +21,7 @@ async function assertDiseasesExist(prisma: any, diseaseIds: (string | null | und
 }
 
 const VaccinationEventCreateSchema = z.object({
+  id: clientSuppliedIdSchema,
   flockId: z.string().uuid(),
   vaccineName: z.string().min(1).max(100),
   vaccineType: z.string().max(100).optional(),
@@ -140,6 +142,17 @@ export async function buildVaccinationEventModule(app: FastifyInstance) {
       return reply.status(400).send({ error: 'DISEASE_NOT_FOUND' });
     }
 
+    // Idempotent create: a replayed offline-sync create carries the same
+    // client-supplied id — return the existing row instead of duplicating
+    // it (and its auto-generated financial record).
+    if (data.id) {
+      const existing = await prisma.vaccinationEvent.findFirst({
+        where: { id: data.id, flock: { organizationId } },
+        include: diseaseInclude,
+      });
+      if (existing) return existing;
+    }
+
     const record = await prisma.vaccinationEvent.create({
       data: {
         vaccineType: data.vaccineType || data.vaccineName,
@@ -175,7 +188,7 @@ export async function buildVaccinationEventModule(app: FastifyInstance) {
 
   app.patch('/:id', { preHandler: [authenticate, requireRole('owner', 'manager')] }, async (request, reply) => {
     const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
-    const data = VaccinationEventCreateSchema.partial().omit({ flockId: true, vaccineInventoryId: true }).parse(request.body);
+    const data = VaccinationEventCreateSchema.partial().omit({ flockId: true, vaccineInventoryId: true, id: true }).parse(request.body);
     const _authUser = (request as any).authUser;
     const organizationId = getOrganizationId(request);
 
