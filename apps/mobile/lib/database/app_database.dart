@@ -93,17 +93,50 @@ class AppDatabase extends _$AppDatabase {
         .write(SyncQueueCompanion(status: const Value('done')));
   }
 
+  /// Maximum number of sync attempts before an entry is auto-skipped.
+  static const int maxSyncRetries = 5;
+
   Future<void> markSyncFailed(int id, String error) async {
     // Read current retry count, then increment — CustomExpression can't
     // be used as a Value<int> in Drift's write() API.
     final row = await (select(syncQueue)..where((t) => t.id.equals(id)))
         .getSingleOrNull();
     final newRetryCount = (row?.retryCount ?? 0) + 1;
+    // After maxSyncRetries failures the entry is 'skipped' instead of
+    // 'failed' so it stops being retried automatically; the user can
+    // still reset it to 'pending' from the Sync Issues screen.
+    final newStatus = newRetryCount >= maxSyncRetries ? 'skipped' : 'failed';
     await (update(syncQueue)..where((t) => t.id.equals(id))).write(
       SyncQueueCompanion(
-        status: const Value('failed'),
+        status: Value(newStatus),
         lastError: Value(error),
         retryCount: Value(newRetryCount),
+      ),
+    );
+  }
+
+  /// Resets a single failed/skipped sync entry back to 'pending' so the
+  /// next sync cycle picks it up again (createdAt ordering is preserved).
+  Future<void> markSyncPending(int id) async {
+    await (update(syncQueue)..where((t) => t.id.equals(id))).write(
+      SyncQueueCompanion(
+        status: const Value('pending'),
+        retryCount: const Value(0),
+      ),
+    );
+  }
+
+  /// Resets ALL failed/skipped sync entries back to 'pending' ("Retry all"
+  /// on the Sync Issues screen). createdAt is untouched so the original
+  /// queue order is preserved.
+  Future<int> retryFailedSyncs() async {
+    return await (update(syncQueue)
+          ..where((t) =>
+              t.status.equals('failed') | t.status.equals('skipped')))
+        .write(
+      SyncQueueCompanion(
+        status: const Value('pending'),
+        retryCount: const Value(0),
       ),
     );
   }
@@ -142,10 +175,12 @@ class AppDatabase extends _$AppDatabase {
     await (delete(syncQueue)..where((t) => t.id.equals(id))).go();
   }
 
-  /// Clears all sync entries with status 'skipped' or 'failed'.
+  /// Clears all sync entries with status 'skipped' or 'done'.
+  /// 'failed' entries are intentionally kept — they are retryable and
+  /// must not be silently discarded.
   Future<void> clearSkippedSyncs() async {
     await (delete(syncQueue)
-          ..where((t) => t.status.equals('skipped') | t.status.equals('failed')))
+          ..where((t) => t.status.equals('skipped') | t.status.equals('done')))
         .go();
   }
 
@@ -410,11 +445,15 @@ class AppDatabase extends _$AppDatabase {
     await delete(cachedSyncMetadatas).go();
   }
 
-  /// Clears everything including the sync queue (used on logout only,
-  /// after the queue has been flushed or the user has confirmed discard).
+  /// Clears all cached data on logout. The sync queue is deliberately
+  /// preserved: pending/failed offline writes are org-scoped data (not
+  /// session tokens) and must survive logout — including the automatic
+  /// logout triggered by a 401 mid-sync — so they can be replayed under
+  /// the next login. Entries that reference entities the new account
+  /// cannot see will fail and eventually land in 'skipped' for manual
+  /// review on the Sync Issues screen.
   Future<void> clearAll() async {
     await clearAllCache();
-    await delete(syncQueue).go();
   }
 }
 

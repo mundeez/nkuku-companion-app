@@ -61,7 +61,8 @@ class _SyncIssuesScreenState extends State<SyncIssuesScreen> {
 
   Future<void> _retryAll() async {
     setState(() => _syncing = true);
-    await SyncService.instance.syncNow();
+    // Reset all failed/skipped entries back to 'pending', then sync.
+    await SyncService.instance.retryFailed();
     if (mounted) {
       setState(() => _syncing = false);
       _load();
@@ -98,7 +99,9 @@ class _SyncIssuesScreenState extends State<SyncIssuesScreen> {
       appBar: AppBar(
         title: const Text('Sync Issues'),
         actions: [
-          if (_issues.any((q) => q['status'] == 'failed'))
+          // Retry-all resets both 'failed' and 'skipped' entries to
+          // 'pending' before syncing, so show it whenever issues exist.
+          if (_issues.isNotEmpty)
             IconButton(
               icon: _syncing
                   ? const SizedBox(
@@ -216,15 +219,18 @@ class _SyncIssuesScreenState extends State<SyncIssuesScreen> {
                             Row(
                               mainAxisAlignment: MainAxisAlignment.end,
                               children: [
-                                if (!isSkipped)
-                                  TextButton.icon(
-                                    icon: const Icon(Icons.refresh, size: 16),
-                                    label: const Text('Retry'),
-                                    onPressed: () async {
-                                      await SyncService.instance.syncNow();
-                                      _load();
-                                    },
-                                  ),
+                                // Both 'failed' and 'skipped' entries can be
+                                // reset to 'pending' for another attempt.
+                                TextButton.icon(
+                                  icon: const Icon(Icons.refresh, size: 16),
+                                  label: const Text('Retry'),
+                                  onPressed: () async {
+                                    final id = item['id'] as int;
+                                    await SyncService.instance
+                                        .retrySyncItem(id);
+                                    _load();
+                                  },
+                                ),
                                 TextButton.icon(
                                   icon: const Icon(Icons.delete_outline,
                                       size: 16),

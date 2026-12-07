@@ -148,6 +148,14 @@ const TokenPayloadSchema = z.object({
 
 export type TokenPayload = z.infer<typeof TokenPayloadSchema>;
 
+/**
+ * Redis key prefix for single-use impersonation handoff tokens (Track D
+ * D-1). POST /platform/impersonation/:sessionId/handoff writes
+ * `imp_handoff:<token>` → impersonation JWT (EX ≤120s); this endpoint
+ * GETDELs it. Shared so both sides agree on the namespace.
+ */
+export const IMPERSONATION_HANDOFF_PREFIX = 'imp_handoff:';
+
 const JWT_SECRET = process.env.JWT_SECRET;
 if (!JWT_SECRET) {
   throw new Error('JWT_SECRET environment variable is required — refusing to start without it');
@@ -937,6 +945,55 @@ export async function buildAuthModule(app: FastifyInstance) {
   app.post('/impersonation-session/end', async (_request, reply) => {
     clearAuthCookies(reply);
     return { success: true };
+  });
+
+  // ── Staff impersonation mobile handoff (Track D D-1) ──
+  // POST /api/v1/auth/impersonation-handoff — redeem a single-use
+  // handoff token minted by POST /platform/impersonation/:sessionId/handoff.
+  // The admin-mobile app receives the token via the
+  // nkuku://impersonate?handoff=<token> deep link and exchanges it here
+  // for the impersonation tenant JWT, which it stores as its access
+  // token (no refresh token — impersonation sessions are non-refreshable).
+  // GETDEL makes the token single-use; the ~2-minute Redis TTL bounds the
+  // window. The token travels in the request body, never in a URL/log.
+  app.post('/impersonation-handoff', { preHandler: [authRateLimit] }, async (request, reply) => {
+    const { token } = z.object({ token: z.string().min(1).max(200) }).parse(request.body ?? {});
+    const redis = (app as any).redis;
+    if (!redis) {
+      return reply.status(503).send({ error: 'HANDOFF_UNAVAILABLE', message: 'Impersonation handoff requires Redis' });
+    }
+    const tenantToken = await redis
+      .getdel(`${IMPERSONATION_HANDOFF_PREFIX}${token}`)
+      .catch(() => null);
+    if (!tenantToken) {
+      return reply.status(401).send({ error: 'INVALID_HANDOFF_TOKEN' });
+    }
+    let payload: TokenPayload;
+    try {
+      payload = TokenPayloadSchema.parse(jwt.verify(tenantToken, SECRET));
+    } catch {
+      return reply.status(401).send({ error: 'INVALID_HANDOFF_TOKEN' });
+    }
+    if (!payload.impersonation) {
+      return reply.status(403).send({ error: 'NOT_IMPERSONATION_TOKEN' });
+    }
+    const endsAt = new Date(payload.impersonation.expiresAt).getTime();
+    const remainingMs = endsAt - Date.now();
+    if (!Number.isFinite(remainingMs) || remainingMs <= 0) {
+      return reply.status(401).send({ error: 'IMPERSONATION_EXPIRED' });
+    }
+    const prisma = (request as any).server?.prisma ?? (reply.server as any)?.prisma;
+    const user = await prisma.user.findUnique({ where: { id: payload.userId } });
+    if (!user || !user.isActive) {
+      return reply.status(401).send({ error: 'USER_INVALID' });
+    }
+    const { passwordHash: _passwordHash, ...safeUser } = user;
+    return {
+      accessToken: tenantToken,
+      user: { ...safeUser, organizationId: payload.organizationId },
+      impersonation: payload.impersonation,
+      expiresAt: payload.impersonation.expiresAt,
+    };
   });
 
   // GET /api/v1/auth/me

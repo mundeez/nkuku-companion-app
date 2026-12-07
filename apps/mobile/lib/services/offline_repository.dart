@@ -480,6 +480,8 @@ class OfflineRepository {
   Future<int> pendingSyncCount() => db.pendingSyncCount();
   Future<void> markSyncDone(int id) => db.markSyncDone(id);
   Future<void> markSyncFailed(int id, String error) => db.markSyncFailed(id, error);
+  Future<void> markSyncPending(int id) => db.markSyncPending(id);
+  Future<int> retryFailedSyncs() => db.retryFailedSyncs();
   Future<void> removeSync(int id) => db.removeSync(id);
   Future<void> clearDoneSyncs() => db.clearDoneSyncs();
   Future<void> clearSkippedSyncs() => db.clearSkippedSyncs();

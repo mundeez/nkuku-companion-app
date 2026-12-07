@@ -289,7 +289,17 @@ class SyncService {
   }
 
   void _assertOk(Response res) {
-    if (res.statusCode == null || res.statusCode! >= 400) {
+    // The API returns some errors (e.g. NOT_FOUND) as HTTP 200 with a JSON
+    // body like {"error": "NOT_FOUND"} — treat a truthy `error` field as a
+    // failure so the entry goes through the normal failure/retry path.
+    // Falsy values (null, false, '', 0) are legitimate success bodies.
+    final statusOk = res.statusCode != null && res.statusCode! < 400;
+    final bodyError = res.data is Map ? res.data['error'] : null;
+    final hasErrorBody = bodyError != null &&
+        bodyError != false &&
+        bodyError != '' &&
+        bodyError != 0;
+    if (!statusOk || hasErrorBody) {
       throw _ApiException(
         res.statusCode ?? 0,
         'API error ${res.statusCode}: ${res.data}',
@@ -315,9 +325,23 @@ class SyncService {
     await _trySync();
   }
 
-  /// Clear skipped items from the queue.
+  /// Resets a single failed/skipped queue entry back to 'pending' and
+  /// immediately attempts a sync (per-item Retry on the Sync Issues screen).
+  Future<void> retrySyncItem(int id) async {
+    await OfflineRepository.instance.markSyncPending(id);
+    await _trySync();
+  }
+
+  /// Resets ALL failed/skipped queue entries back to 'pending' and
+  /// immediately attempts a sync ("Retry all" on the Sync Issues screen).
+  Future<void> retryFailed() async {
+    await OfflineRepository.instance.retryFailedSyncs();
+    await _trySync();
+  }
+
+  /// Clear skipped items from the queue. 'failed' entries are kept —
+  /// they remain retryable via retryFailed()/retrySyncItem().
   Future<void> clearSkipped() async {
-    // Clear all failed/skipped entries from the Drift sync queue.
     await OfflineRepository.instance.clearSkippedSyncs();
     _skippedCount = 0;
   }

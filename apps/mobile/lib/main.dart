@@ -6,6 +6,7 @@ import 'screens/suspended_screen.dart';
 import 'widgets/bottom_nav.dart';
 import 'widgets/upgrade_sheet.dart';
 import 'services/auth_service.dart';
+import 'services/deep_link_service.dart';
 import 'services/api_service.dart';
 import 'services/notification_service.dart';
 import 'services/connectivity_service.dart';
@@ -23,6 +24,8 @@ const _sentryDsn = String.fromEnvironment('APP_SENTRY_DSN', defaultValue: '');
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await AuthService.init();
+  // nkuku:// deep links — currently the staff-impersonation handoff.
+  await DeepLinkService.init();
   await NotificationService.init();
   // Initialize Drift database and offline repository
   final db = AppDatabase();

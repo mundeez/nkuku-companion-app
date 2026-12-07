@@ -208,9 +208,12 @@ class BroilerService {
   /// flock's clock and anchors the org's trial/free-cycle window.
   /// Owner/manager only; pending flocks get 402 PENDING_FLOCK on record
   /// mutations until this is called.
-  static Future<BroilerFlock> collectFlock(String id) async {
-    final res = await ApiService.dio
-        .post('/api/v1/broiler-flocks/$id/collect', data: const {});
+  static Future<BroilerFlock> collectFlock(String id,
+      {String? collectionDate}) async {
+    final res = await ApiService.dio.post('/api/v1/broiler-flocks/$id/collect',
+        data: collectionDate != null
+            ? {'collectionDate': collectionDate}
+            : const {});
     _assertOk(res);
     ConnectivityService.instance.markOnline();
     final payload = res.data is Map ? (res.data['flock'] ?? res.data) : res.data;
@@ -1568,7 +1571,16 @@ class BroilerService {
   }
 
   static void _assertOk(Response<dynamic> res) {
-    if (res.statusCode == null || res.statusCode! >= 400) {
+    // Some endpoints return errors (e.g. NOT_FOUND) as HTTP 200 with a
+    // JSON body like {"error": "NOT_FOUND"} — treat a truthy `error`
+    // field as failure. Falsy values (null, false, '', 0) are fine.
+    final statusOk = res.statusCode != null && res.statusCode! < 400;
+    final bodyError = res.data is Map ? res.data['error'] : null;
+    final hasErrorBody = bodyError != null &&
+        bodyError != false &&
+        bodyError != '' &&
+        bodyError != 0;
+    if (!statusOk || hasErrorBody) {
       final message = res.data is Map
           ? (res.data['error'] ?? res.data['message'] ?? 'Request failed')
           : 'Request failed';

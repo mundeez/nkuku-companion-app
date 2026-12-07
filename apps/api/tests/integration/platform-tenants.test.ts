@@ -354,6 +354,42 @@ describe('Platform tenant ops (P2)', () => {
       expect(row.active).toBe(true);
     });
 
+    // ── Mobile deep-link handoff (Track D D-1) ──
+    it('handoff is bound to the staff member who started the session', async () => {
+      // superToken holds tenants.impersonate but did not start this session.
+      const res = await post(`/api/v1/platform/impersonation/${sessionId}/handoff`, {}, superToken);
+      expect(res.status).toBe(403);
+    });
+
+    it('mints a single-use handoff token that redeems for the tenant JWT', async () => {
+      const mint = await post(`/api/v1/platform/impersonation/${sessionId}/handoff`, {}, supportToken);
+      expect(mint.status).toBe(200);
+      expect(mint.data.handoff).toBeTruthy();
+      expect(mint.data.handoffExpiresInSeconds).toBeLessThanOrEqual(120);
+
+      const redeem = await post('/api/v1/auth/impersonation-handoff', { token: mint.data.handoff });
+      expect(redeem.status).toBe(200);
+      expect(redeem.data.accessToken).toBeTruthy();
+      expect(redeem.data.user.id).toBe(impTargetUserId);
+      expect(redeem.data.impersonation.sessionId).toBe(sessionId);
+
+      // The redeemed JWT authenticates as the impersonated tenant user.
+      const me = await get('/api/v1/account/me', redeem.data.accessToken);
+      expect(me.status).toBe(200);
+      expect(me.data.id).toBe(impTargetUserId);
+
+      // Single-use: replaying the same handoff token fails.
+      const replay = await post('/api/v1/auth/impersonation-handoff', { token: mint.data.handoff });
+      expect(replay.status).toBe(401);
+      expect(replay.data.error).toBe('INVALID_HANDOFF_TOKEN');
+    });
+
+    it('rejects unknown handoff tokens', async () => {
+      const res = await post('/api/v1/auth/impersonation-handoff', { token: 'not-a-real-token' });
+      expect(res.status).toBe(401);
+      expect(res.data.error).toBe('INVALID_HANDOFF_TOKEN');
+    });
+
     it('ending the session flips active → false; second end → 422', async () => {
       const res = await post(`/api/v1/platform/impersonation/${sessionId}/end`, {}, supportToken);
       expect(res.status).toBe(200);
@@ -361,6 +397,11 @@ describe('Platform tenant ops (P2)', () => {
 
       const again = await post(`/api/v1/platform/impersonation/${sessionId}/end`, {}, supportToken);
       expect(again.status).toBe(422);
+
+      // No new handoffs once the session is ended.
+      const handoff = await post(`/api/v1/platform/impersonation/${sessionId}/handoff`, {}, supportToken);
+      expect(handoff.status).toBe(422);
+      expect(handoff.data.error).toBe('ALREADY_ENDED');
     });
   });
 

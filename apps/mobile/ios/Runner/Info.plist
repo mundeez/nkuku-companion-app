@@ -92,6 +92,14 @@
 					<string>com.googleusercontent.apps.YOUR_REVERSED_CLIENT_ID</string>
 				</array>
 			</dict>
+			<!-- Nkuku deep links — staff-impersonation handoff (Track D D-1):
+			     nkuku://impersonate?handoff=<single-use token> -->
+			<dict>
+				<key>CFBundleURLSchemes</key>
+				<array>
+					<string>nkuku</string>
+				</array>
+			</dict>
 		</array>
 		<!-- Facebook app events (required by flutter_facebook_auth) -->
 		<key>FacebookAutoLogAppEventsEnabled</key>

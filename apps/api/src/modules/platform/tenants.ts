@@ -16,19 +16,21 @@
 //   POST   /tenants/:id/delete                   tenants.delete + reauth (GDPR soft-delete)
 //   POST   /tenants/:id/impersonate              tenants.impersonate + reauth
 //   POST   /impersonation/:sessionId/end         tenants.impersonate
+//   POST   /impersonation/:sessionId/handoff      tenants.impersonate — mobile deep-link token
 //   GET    /impersonation                        tenants.read — session list
 //   GET    /audit-events                         audit.read — platform event feed
 
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import jwt from 'jsonwebtoken';
+import crypto from 'crypto';
 import {
   requireStaff,
   requireReauth,
   getClientIp,
 } from '../../core/staff-auth/staff-auth.service.js';
 import { writePlatformAudit } from '../../core/staff-auth/audit.service.js';
-import { denyImpersonation } from '../auth/routes.js';
+import { denyImpersonation, IMPERSONATION_HANDOFF_PREFIX } from '../auth/routes.js';
 import {
   getEffectivePlanCode,
   getActiveTenantOverride,
@@ -42,6 +44,43 @@ const JWT_SECRET = process.env.JWT_SECRET!;
 
 // Impersonated tenant tokens: full act-as for 30 minutes, non-refreshable.
 const IMPERSONATION_TTL_MINUTES = 30;
+
+// Mobile deep-link handoff tokens (Track D D-1): single-use, ~2-minute
+// Redis entries that wrap a freshly minted impersonation JWT. The token
+// itself travels in the nkuku://impersonate?handoff= URI; the JWT never
+// leaves the API → tenant-app channel.
+const IMPERSONATION_HANDOFF_TTL_SECONDS = 120;
+
+/**
+ * Mint the impersonation tenant JWT — identical claim shape to a login
+ * token plus the `impersonation` block authenticate() reads. Shared by
+ * POST /tenants/:id/impersonate and POST /impersonation/:id/handoff so
+ * both handoff surfaces issue the same credential.
+ */
+function mintImpersonationJwt(params: {
+  user: { id: string; email: string | null; phone: string | null; role: string };
+  organizationId: string;
+  staffId: string;
+  sessionId: string;
+  expiresAt: Date;
+}): string {
+  return jwt.sign(
+    {
+      userId: params.user.id,
+      email: params.user.email,
+      phone: params.user.phone,
+      role: params.user.role,
+      organizationId: params.organizationId,
+      impersonation: {
+        staffId: params.staffId,
+        sessionId: params.sessionId,
+        expiresAt: params.expiresAt.toISOString(),
+      },
+    },
+    JWT_SECRET,
+    { expiresIn: `${IMPERSONATION_TTL_MINUTES}m` },
+  );
+}
 
 // ── Schemas ─────────────────────────────────────────────
 const ListQuerySchema = z.object({
@@ -1001,22 +1040,13 @@ export async function buildPlatformTenantsModule(app: FastifyInstance) {
 
       // 3. Mint the tenant token — identical claim shape to a login token
       //    plus the impersonation block authenticate() reads.
-      const token = jwt.sign(
-        {
-          userId: target.id,
-          email: target.email,
-          phone: target.phone,
-          role: target.role,
-          organizationId: id,
-          impersonation: {
-            staffId: actor.staffId,
-            sessionId: session.id,
-            expiresAt: expiresAt.toISOString(),
-          },
-        },
-        JWT_SECRET,
-        { expiresIn: `${IMPERSONATION_TTL_MINUTES}m` },
-      );
+      const token = mintImpersonationJwt({
+        user: target,
+        organizationId: id,
+        staffId: actor.staffId,
+        sessionId: session.id,
+        expiresAt,
+      });
 
       return {
         token,
@@ -1064,6 +1094,93 @@ export async function buildPlatformTenantsModule(app: FastifyInstance) {
       });
 
       return { sessionId, endedAt: updated.endedAt };
+    },
+  );
+
+  // ── POST /impersonation/:sessionId/handoff — mobile deep-link token ──
+  // Track D D-1: admin-mobile can't use the web handoff (the tenant JWT
+  // would have to travel inside a nkuku:// URI). Instead it redeems a
+  // single-use, ~2-minute handoff token via
+  // nkuku://impersonate?handoff=<token>; the tenant app exchanges it at
+  // POST /auth/impersonation-handoff for the real impersonation JWT.
+  // The handoff value stored in Redis IS the minted JWT — single-use via
+  // GETDEL on redeem, TTL bounded by both the handoff window and the
+  // session's remaining life. Only the staff member who started the
+  // session may mint handoffs for it. The token is never logged.
+  app.post(
+    '/impersonation/:sessionId/handoff',
+    { preHandler: [requireStaff('tenants.impersonate')] },
+    async (request, reply) => {
+      const { sessionId } = z.object({ sessionId: z.string().uuid() }).parse(request.params);
+      const actor = actorOf(request);
+
+      const session = await prisma.impersonationSession.findUnique({ where: { id: sessionId } });
+      if (!session) return reply.status(404).send({ error: 'NOT_FOUND' });
+      if (session.staffUserId !== actor.staffId) {
+        return reply.status(403).send({
+          error: 'FORBIDDEN',
+          message: 'Only the staff member who started this impersonation session can mint a handoff',
+        });
+      }
+      if (session.endedAt) {
+        return reply.status(422).send({ error: 'ALREADY_ENDED' });
+      }
+      const remainingMs = session.expiresAt.getTime() - Date.now();
+      if (remainingMs <= 0) {
+        return reply.status(422).send({ error: 'SESSION_EXPIRED' });
+      }
+
+      const target = await prisma.user.findUnique({ where: { id: session.targetUserId } });
+      if (!target || !target.isActive) {
+        return reply.status(422).send({ error: 'USER_INACTIVE' });
+      }
+
+      if (!redis) {
+        return reply.status(503).send({
+          error: 'HANDOFF_UNAVAILABLE',
+          message: 'Impersonation handoff requires Redis',
+        });
+      }
+
+      // Mint a fresh impersonation JWT (same claims as /impersonate) and
+      // wrap it in the single-use handoff token.
+      const tenantJwt = mintImpersonationJwt({
+        user: target,
+        organizationId: session.organizationId,
+        staffId: actor.staffId,
+        sessionId: session.id,
+        expiresAt: session.expiresAt,
+      });
+      const handoffToken = crypto.randomBytes(32).toString('base64url');
+      const ttlSeconds = Math.min(
+        IMPERSONATION_HANDOFF_TTL_SECONDS,
+        Math.floor(remainingMs / 1000),
+      );
+      await redis.set(
+        `${IMPERSONATION_HANDOFF_PREFIX}${handoffToken}`,
+        tenantJwt,
+        'EX',
+        ttlSeconds,
+      );
+
+      await writePlatformAudit(prisma, {
+        actorStaffId: actor.staffId,
+        actorRole: actor.role,
+        action: 'tenant.impersonate_handoff',
+        targetType: 'user',
+        targetId: session.targetUserId,
+        organizationId: session.organizationId,
+        reason: `Mobile handoff minted for session ${sessionId}`,
+        after: { sessionId, handoffTtlSeconds: ttlSeconds },
+        ...auditCtx(request),
+      });
+
+      return {
+        handoff: handoffToken,
+        handoffExpiresInSeconds: ttlSeconds,
+        sessionId: session.id,
+        expiresAt: session.expiresAt,
+      };
     },
   );
 

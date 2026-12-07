@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:ui';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -50,6 +51,16 @@ class AuthService {
   static bool get isOwner => role == 'owner';
   static bool get isManager => role == 'manager';
   static bool get isViewer => role == 'viewer';
+
+  // ── Staff impersonation session (Track D D-1) ──
+  // Set when the current access token is a 30-min impersonation JWT
+  // adopted via the nkuku://impersonate?handoff= deep link. Shape:
+  // {sessionId, staffId, expiresAt, actingAs}.
+  static Map<String, dynamic>? _impersonation;
+
+  /// Impersonation metadata when running under a staff session, else null.
+  static Map<String, dynamic>? get impersonation => _impersonation;
+  static bool get isImpersonating => _impersonation != null;
   static bool get isFlockMinder => role == 'flock_minder';
   static bool get isSalesPerson => role == 'sales_person';
   static bool get canEdit => isOwner || isManager;
@@ -84,6 +95,16 @@ class AuthService {
     final userRole = _prefs.getString('user_role');
     if (userEmail != null) {
       _user = {'email': userEmail, 'role': userRole ?? 'viewer'};
+    }
+    // Restore impersonation metadata (the token itself comes from
+    // secure storage above — expiry is enforced server-side per request).
+    final impJson = _prefs.getString('impersonation');
+    if (impJson != null) {
+      try {
+        _impersonation = jsonDecode(impJson) as Map<String, dynamic>;
+      } catch (_) {
+        _impersonation = null;
+      }
     }
   }
 
@@ -207,6 +228,9 @@ class AuthService {
     await _secure.write(key: 'refresh_token', value: refreshToken);
     await _prefs.setString('user_email', user['email'] ?? '');
     await _prefs.setString('user_role', user['role'] ?? 'viewer');
+    // A real login replaces any impersonation session.
+    _impersonation = null;
+    await _prefs.remove('impersonation');
   }
 
   static Future<bool> login(String email, String password) async {
@@ -330,6 +354,75 @@ class AuthService {
         refreshToken: data['refreshToken'],
         user: data['user'],
       );
+      _notifyAuthStateChanged();
+      return true;
+    } on DioException catch (e) {
+      _lastError = _dioError(e);
+      return false;
+    } catch (e) {
+      _lastError = 'Unexpected error: $e';
+      return false;
+    }
+  }
+
+  /// Adopt a staff-impersonation session delivered via the
+  /// `nkuku://impersonate?handoff=TOKEN` deep link (Track D D-1).
+  /// Exchanges the single-use handoff token at
+  /// POST /api/v1/auth/impersonation-handoff for the 30-minute
+  /// impersonation tenant JWT and stores it as the access token —
+  /// deliberately WITHOUT a refresh token (impersonation sessions are
+  /// non-refreshable; when the JWT expires the next 401 logs out).
+  /// Any previous session (and its refresh token) is replaced.
+  static Future<bool> adoptImpersonationHandoff(String handoffToken) async {
+    _lastError = null;
+    _pendingDeletion = null;
+    try {
+      // Bare Dio — ApiService.dio's interceptor would stamp the CURRENT
+      // session's token over any Authorization header we set.
+      final dio = Dio(BaseOptions(
+        baseUrl: ApiService.baseUrl,
+        connectTimeout: const Duration(seconds: 30),
+        receiveTimeout: const Duration(seconds: 30),
+        validateStatus: (s) => s != null && s < 500,
+      ));
+      final res = await dio.post(
+        '/api/v1/auth/impersonation-handoff',
+        data: {'token': handoffToken},
+      );
+      final status = res.statusCode ?? 0;
+      if (status < 200 || status >= 300) {
+        _lastError = res.data is Map && res.data['message'] != null
+            ? res.data['message'].toString()
+            : 'Impersonation handoff failed ($status).';
+        return false;
+      }
+      final data = res.data as Map<String, dynamic>;
+      final accessToken = data['accessToken']?.toString();
+      final user = data['user'] as Map<String, dynamic>?;
+      if (accessToken == null || accessToken.isEmpty || user == null) {
+        _lastError = 'Impersonation handoff returned an incomplete session.';
+        return false;
+      }
+      _token = accessToken;
+      _user = user;
+      await _secure.write(key: 'access_token', value: accessToken);
+      // No refresh token — impersonation sessions are non-refreshable.
+      await _secure.delete(key: 'refresh_token');
+      await _prefs.setString('user_email', user['email']?.toString() ?? '');
+      await _prefs.setString('user_role', user['role']?.toString() ?? 'viewer');
+      final imp = data['impersonation'] as Map<String, dynamic>?;
+      if (imp != null) {
+        _impersonation = {
+          'sessionId': imp['sessionId'],
+          'staffId': imp['staffId'],
+          'expiresAt': data['expiresAt'] ?? imp['expiresAt'],
+          'actingAs': user['email'] ?? user['name'],
+        };
+        await _prefs.setString('impersonation', jsonEncode(_impersonation));
+      } else {
+        _impersonation = null;
+        await _prefs.remove('impersonation');
+      }
       _notifyAuthStateChanged();
       return true;
     } on DioException catch (e) {
@@ -852,14 +945,19 @@ class AuthService {
   static Future<void> logout() async {
     _token = null;
     _user = null;
+    _impersonation = null;
     await _secure.delete(key: 'access_token');
     await _secure.delete(key: 'refresh_token');
     await _prefs.remove('user_email');
     await _prefs.remove('user_role');
+    await _prefs.remove('impersonation');
     // Clear the session-scoped API cache so the next login never sees
     // another account's cached data.
     ApiCache.clear();
-    // Clear the offline cache and sync queue.
+    // Clear the session-scoped offline cache. The sync queue is
+    // intentionally preserved so pending offline writes survive logout
+    // (and the automatic logout on a mid-sync 401) and replay under the
+    // next login — see AppDatabase.clearAll().
     await OfflineRepository.instance.clearAll();
     _notifyAuthStateChanged();
   }

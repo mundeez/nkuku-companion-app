@@ -3,6 +3,7 @@ import 'package:fl_chart/fl_chart.dart';
 import 'package:intl/intl.dart';
 import '../models/announcement.dart';
 import '../models/dashboard_summary.dart';
+import '../services/auth_service.dart';
 import '../services/announcement_service.dart';
 import '../services/billing_service.dart';
 import '../services/dashboard_service.dart';
@@ -11,6 +12,7 @@ import '../widgets/announcement_banner.dart';
 import '../widgets/skeleton.dart';
 import '../widgets/ad_slot.dart';
 import '../widgets/trial_badge.dart';
+import '../widgets/impersonation_banner.dart';
 import 'alerts_screen.dart';
 import 'locked_screen.dart';
 
@@ -174,6 +176,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
+        // Staff impersonation session banner (Track D D-1).
+        if (AuthService.isImpersonating) ...[
+          const ImpersonationBanner(),
+          const SizedBox(height: 12),
+        ],
         // P4: trial badge + platform announcements above the KPIs.
         if (_access?.isTrialing == true) ...[
           TrialBadge(access: _access!),

@@ -4,7 +4,7 @@ import { Fragment, Suspense, useCallback, useEffect, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { useAuth } from "@/components/auth-provider";
-import { listAuditEvents } from "@/lib/api/platform";
+import { listAuditEvents, downloadAccessReviewCsv } from "@/lib/api/platform";
 import type { AuditEvent, Paged } from "@/lib/types";
 import { formatDateTime, timeAgo } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
@@ -52,6 +52,7 @@ function AuditInner() {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
+  const [exporting, setExporting] = useState(false);
 
   const setQuery = useCallback(
     (patch: Record<string, string | number | undefined>) => {
@@ -108,9 +109,28 @@ function AuditInner() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-3xl font-bold">Platform Audit Log</h1>
-        <p className="text-muted-foreground">Append-only record of every staff action</p>
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <h1 className="text-3xl font-bold">Platform Audit Log</h1>
+          <p className="text-muted-foreground">Append-only record of every staff action</p>
+        </div>
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={exporting}
+          onClick={async () => {
+            setExporting(true);
+            try {
+              await downloadAccessReviewCsv();
+            } catch (e: any) {
+              setError(e.message || "Export failed");
+            } finally {
+              setExporting(false);
+            }
+          }}
+        >
+          {exporting ? "Exporting…" : "Access review (CSV)"}
+        </Button>
       </div>
 
       <Card>

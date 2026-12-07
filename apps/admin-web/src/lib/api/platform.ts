@@ -797,6 +797,22 @@ export async function getAnalyticsCohorts(): Promise<{ cohorts: AnalyticsCohort[
   return apiFetch(`${PLATFORM_BASE}/analytics/cohorts`);
 }
 
+/** Quarterly staff-access review CSV — same blob-download pattern as analytics. */
+export async function downloadAccessReviewCsv() {
+  const res = await fetch(`${PLATFORM_BASE}/staff/access-review.csv`, {
+    headers: { Authorization: `Bearer ${getAccessToken()}` },
+    credentials: "include",
+  });
+  if (!res.ok) throw new ApiRequestError(res.status, await res.json().catch(() => null));
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `staff-access-review-${new Date().toISOString().slice(0, 10)}.csv`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
 /** CSV export — apiFetch is JSON-only, so this uses a raw fetch + blob. */
 export async function downloadAnalyticsCsv(from?: string, to?: string) {
   const qs = new URLSearchParams();

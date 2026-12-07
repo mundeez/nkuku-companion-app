@@ -1,7 +1,13 @@
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 import '../api.dart';
+import '../reauth.dart';
 
 /// Tenant dossier — org info, plan, members, subscription, flock summary.
+/// Members rows offer "Impersonate" (tenants.impersonate + fresh reauth):
+/// starts a session via the platform API, mints a single-use handoff
+/// token, then opens the tenant app through nkuku://impersonate?handoff=
+/// (Track D D-1 mobile parity with the admin-web handoff).
 class TenantDetailScreen extends StatefulWidget {
   final String tenantId;
   final String? tenantName;
@@ -14,11 +20,16 @@ class TenantDetailScreen extends StatefulWidget {
 class _TenantDetailScreenState extends State<TenantDetailScreen> {
   Map<String, dynamic>? _data;
   String? _error;
+  bool _canImpersonate = false;
+  bool _impersonating = false;
 
   @override
   void initState() {
     super.initState();
     _load();
+    Api.hasPermission('tenants.impersonate').then((v) {
+      if (mounted) setState(() => _canImpersonate = v);
+    });
   }
 
   Future<void> _load() async {
@@ -27,6 +38,62 @@ class _TenantDetailScreenState extends State<TenantDetailScreen> {
       if (mounted) setState(() { _data = d; _error = null; });
     } catch (e) {
       if (mounted) setState(() => _error = e.toString());
+    }
+  }
+
+  void _snack(String msg, {bool isError = false}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(msg),
+      backgroundColor: isError ? Colors.red.shade700 : null,
+    ));
+  }
+
+  /// Reason prompt → fresh reauth → impersonate → handoff → open app.
+  Future<void> _startImpersonation(Map<String, dynamic> member) async {
+    final user = member['user'] as Map<String, dynamic>?;
+    final userId = user?['id']?.toString();
+    final targetLabel =
+        (user?['email'] ?? user?['name'] ?? 'user').toString();
+    if (userId == null) return;
+
+    final reason = await showDialog<String>(
+      context: context,
+      builder: (_) => _ImpersonateReasonDialog(targetLabel: targetLabel),
+    );
+    if (reason == null || reason.trim().isEmpty || !mounted) return;
+
+    // Dangerous write — same fresh-reauth gate as the web console.
+    if (!await ensureReauth(context)) return;
+    if (!mounted) return;
+
+    setState(() => _impersonating = true);
+    try {
+      final session = await Api.impersonateTenant(
+        widget.tenantId,
+        targetUserId: userId,
+        reason: reason.trim(),
+      );
+      final sessionId = session['sessionId']?.toString();
+      if (sessionId == null) throw Exception('No session id returned');
+
+      final handoff = await Api.impersonationHandoff(sessionId);
+      final token = handoff['handoff']?.toString();
+      if (token == null || token.isEmpty) {
+        throw Exception('No handoff token returned');
+      }
+
+      final uri = Uri.parse(
+          'nkuku://impersonate?handoff=${Uri.encodeComponent(token)}');
+      final opened = await launchUrl(uri,
+          mode: LaunchMode.externalApplication);
+      if (!opened) throw Exception('Could not open the Nkuku app');
+      _snack('Impersonation started — switch to the Nkuku app. '
+          'Session ends ${session['expiresAt'] ?? ''}');
+    } catch (e) {
+      _snack('Impersonation failed: $e', isError: true);
+    } finally {
+      if (mounted) setState(() => _impersonating = false);
     }
   }
 
@@ -89,10 +156,7 @@ class _TenantDetailScreenState extends State<TenantDetailScreen> {
                 ]),
               _section('Members (${members.length})', [
                 for (final m in members)
-                  _row(
-                    '${m['user']?['name'] ?? m['user']?['email'] ?? '?'}',
-                    '${m['role']}${m['user']?['isActive'] == false ? ' · inactive' : ''}',
-                  ),
+                  _memberRow(m as Map<String, dynamic>),
               ]),
               if (subs.isNotEmpty)
                 _section('Subscription', [
@@ -110,6 +174,49 @@ class _TenantDetailScreenState extends State<TenantDetailScreen> {
             ],
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _memberRow(Map<String, dynamic> m) {
+    final user = m['user'] as Map<String, dynamic>?;
+    final userId = user?['id']?.toString();
+    final inactive = user?['isActive'] == false;
+    final org = _data?['organization'] as Map<String, dynamic>?;
+    final suspended = org?['suspendedAt'] != null;
+    final canImpersonate = _canImpersonate &&
+        !_impersonating &&
+        userId != null &&
+        !inactive &&
+        !suspended;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              '${user?['name'] ?? user?['email'] ?? '?'}',
+              style: const TextStyle(fontSize: 13),
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          Text(
+            '${m['role']}${inactive ? ' · inactive' : ''}',
+            style: const TextStyle(fontSize: 13, color: Colors.grey),
+          ),
+          if (canImpersonate)
+            IconButton(
+              icon: _impersonating
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2))
+                  : const Icon(Icons.person_search_outlined, size: 20),
+              tooltip: 'Impersonate in tenant app',
+              visualDensity: VisualDensity.compact,
+              onPressed: () => _startImpersonation(m),
+            ),
+        ],
       ),
     );
   }
@@ -145,6 +252,70 @@ class _TenantDetailScreenState extends State<TenantDetailScreen> {
               style: const TextStyle(fontSize: 13, color: Colors.grey)),
         ],
       ),
+    );
+  }
+}
+
+/// Reason prompt for the impersonation session — mirrors the admin-web
+/// impersonate dialog (reason is required, min 3 chars server-side).
+class _ImpersonateReasonDialog extends StatefulWidget {
+  final String targetLabel;
+  const _ImpersonateReasonDialog({required this.targetLabel});
+
+  @override
+  State<_ImpersonateReasonDialog> createState() =>
+      _ImpersonateReasonDialogState();
+}
+
+class _ImpersonateReasonDialogState extends State<_ImpersonateReasonDialog> {
+  final _controller = TextEditingController();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text('Impersonate ${widget.targetLabel}'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const Text(
+            'Mints a 30-minute, non-refreshable tenant session and opens '
+            'the Nkuku app signed in as this user. Every mutation lands in '
+            'the tenant audit log.',
+            style: TextStyle(fontSize: 13),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _controller,
+            maxLines: 3,
+            decoration: const InputDecoration(
+              labelText: 'Reason (required)',
+              hintText: 'e.g. Reproducing reported bug in growth chart',
+              border: OutlineInputBorder(),
+            ),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () {
+            final reason = _controller.text.trim();
+            if (reason.length < 3) return;
+            Navigator.of(context).pop(reason);
+          },
+          child: const Text('Start impersonation'),
+        ),
+      ],
     );
   }
 }

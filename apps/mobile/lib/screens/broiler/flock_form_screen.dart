@@ -188,9 +188,22 @@ class _FlockFormScreenState extends State<FlockFormScreen> {
         body['vaccinationScheduleId'] = null;
       }
 
-      final saved = widget.flock == null
+      var saved = widget.flock == null
           ? await BroilerService.createFlock(flock)
           : await BroilerService.updateFlock(widget.flock!.id, body);
+
+      // chicksCollected is a dedicated transition — the form's "chicks
+      // collected" checkbox maps to POST /:id/collect after the flock
+      // exists. Skipped for offline pending_* ids (collect needs the
+      // server id; user can collect from the detail screen later).
+      if (_chicksCollected &&
+          saved.chicksCollected != true &&
+          !saved.id.startsWith('pending_')) {
+        saved = await BroilerService.collectFlock(
+          saved.id,
+          collectionDate: _collectionDate?.toIso8601String().split('T').first,
+        );
+      }
 
       if (!mounted) return;
       Navigator.pop(context, saved);
@@ -360,11 +373,15 @@ class _FlockFormScreenState extends State<FlockFormScreen> {
                       ),
                       const SizedBox(height: 12),
                     ],
+                    // Once collected, the flag is read-only — un-collecting
+                    // is a deliberate action on the flock detail screen.
                     SwitchListTile(
                       contentPadding: EdgeInsets.zero,
                       title: const Text('Chicks collected'),
                       value: _chicksCollected,
-                      onChanged: (v) => setState(() => _chicksCollected = v),
+                      onChanged: isEdit && widget.flock?.chicksCollected == true
+                          ? null
+                          : (v) => setState(() => _chicksCollected = v),
                     ),
                     if (_chicksCollected) ...[
                       ListTile(

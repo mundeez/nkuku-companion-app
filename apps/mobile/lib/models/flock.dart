@@ -161,7 +161,8 @@ class BroilerFlock {
       'finisherDay': finisherDay ?? 29,
       if (chickPriceZmw != null) 'chickPriceZmw': chickPriceZmw,
       if (housingType.isNotEmpty) 'housingType': housingType,
-      if (chicksCollected != null) 'chicksCollected': chicksCollected,
+      // chicksCollected is read-only — collection is a dedicated
+      // POST /:id/collect transition (Free-Cycle monetization).
       if (collectionDate != null) 'collectionDate': collectionDate,
       if (chickQualityNotes != null && chickQualityNotes!.isNotEmpty)
         'chickQualityNotes': chickQualityNotes,

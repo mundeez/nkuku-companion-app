@@ -21,8 +21,9 @@ const Map<String, Set<String>> kRolePermissions = {
     'announcements.write',
     'flags.write',
     'analytics.read',
+    'tenants.impersonate',
   },
-  'support': {'billing.read'},
+  'support': {'billing.read', 'tenants.impersonate'},
   'finance': {'billing.read', 'billing.plans.write', 'analytics.read'},
   'content_editor': {'catalogue.write'},
   'marketing': {'announcements.write', 'analytics.read'},
@@ -219,6 +220,36 @@ class Api {
 
   static Future<void> endImpersonation(String sessionId) async {
     await dio.post('/api/v1/platform/impersonation/$sessionId/end');
+  }
+
+  /// POST /platform/tenants/:id/impersonate — requires tenants.impersonate
+  /// + fresh reauth (call [ensureReauth] first). Returns
+  /// {token, sessionId, expiresAt, targetUser, banner}.
+  static Future<Map<String, dynamic>> impersonateTenant(
+    String orgId, {
+    required String targetUserId,
+    required String reason,
+    String? ticketId,
+  }) async {
+    final r = await dio.post('/api/v1/platform/tenants/$orgId/impersonate',
+        data: {
+          'targetUserId': targetUserId,
+          'reason': reason,
+          'ticketId': ?ticketId,
+        });
+    return Map<String, dynamic>.from(r.data);
+  }
+
+  /// POST /platform/impersonation/:sessionId/handoff — mints a single-use,
+  /// ~2-minute token for the nkuku://impersonate?handoff= deep link into
+  /// the tenant app (Track D D-1). Only the session's owning staff member
+  /// may call this. Returns {handoff, handoffExpiresInSeconds, sessionId,
+  /// expiresAt}.
+  static Future<Map<String, dynamic>> impersonationHandoff(
+      String sessionId) async {
+    final r = await dio
+        .post('/api/v1/platform/impersonation/$sessionId/handoff');
+    return Map<String, dynamic>.from(r.data);
   }
 
   // ── Re-auth (dangerous writes, ≤5 min freshness) ──────
